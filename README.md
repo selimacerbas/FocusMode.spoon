@@ -75,6 +75,7 @@ hs.loadSpoon("FocusMode")
 -- spoon.FocusMode.mouseDim = true
 -- spoon.FocusMode.windowCornerRadius = 6
 -- spoon.FocusMode.eventSettleDelay = 0.03 -- smoother with tilers
+-- spoon.FocusMode.windowUpdateThrottle = 1 / 60 -- live move/resize updates (60 fps)
 -- spoon.FocusMode.perWindowFocus = true   -- only undim the focused window
 -- spoon.FocusMode.fadeOutDuration = 0.3   -- smooth fade when losing focus
 -- spoon.FocusMode.dimDelay = 1.0          -- 1s grace before dimming starts
@@ -114,6 +115,8 @@ Set these before `:start()` in `init.lua`.
 | `mouseDim`               | `boolean`          | `true`   | If `true`, the entire app under your cursor stays undimmed (even when not focused).   |
 | `mouseUpdateThrottle`    | `number` (seconds) | `0.05`   | Throttle for mouse move handling; lower is more responsive, higher is lighter on CPU. |
 | `eventSettleDelay`       | `number` (seconds) | `0.03`   | Debounce for focus/move/resize bursts (useful with tilers like PaperWM).              |
+| `windowUpdateThrottle`   | `number` (seconds) | `1 / 60` | Minimum interval for direct move/resize redraws. Use `1 / 30` to reduce drag-time CPU usage. Does not poll while idle. |
+| `profilePerformance`     | `boolean`          | `false`  | Collect aggregate elapsed timings for queries and rendering; inspect with `:performanceStats()`. |
 | `perWindowFocus`         | `boolean`          | `false`  | If `true`, only the focused window is undimmed (not all windows of that app).         |
 | `fadeOutDuration`        | `number` (seconds) | `0.3`    | Duration for departing windows to fade back into the dim. Set `0` for instant.        |
 | `dimDelay`               | `number` (seconds) | `0.0`    | Grace period before fading starts. Switch back within this time for instant undim.    |
@@ -131,6 +134,7 @@ Set these before `:start()` in `init.lua`.
 * `spoon.FocusMode:stop()` – Stop and clean up.
 * `spoon.FocusMode:toggle()` – Toggle running state.
 * `spoon.FocusMode:bindHotkeys({ start = {...}, stop = {...} })` – Rebind hotkeys.
+* `spoon.FocusMode:performanceStats(reset)` – Return timing counts, total/average/max milliseconds per stage; pass `true` to also clear the collected data.
 
 > The Spoon is designed to be **click-through** and **non-activating**. Overlays join all Spaces so the shade follows you as you move.
 
@@ -142,6 +146,32 @@ Set these before `:start()` in `init.lua`.
 * The overlay is filled with a semi-opaque rectangle (the dim), and we “punch holes” for windows that should be visible using a compositing rule.
 * Holes are created for **all windows of the focused app**; if `mouseDim = true`, holes are also added for **all windows of the app under your cursor**.
 * Redraws are **debounced** (`eventSettleDelay`) to avoid flicker while window managers are shuffling frames.
+* Windows with active cutouts also have direct accessibility move/resize watchers. Their first update is scheduled immediately; subsequent redraws are **throttled** (`windowUpdateThrottle`) so the cutout follows movement without waiting for `hs.window.filter`'s half-second delay. Title-bar drag events also trigger throttled geometry checks for apps that defer accessibility notifications; filtered movement events remain as a fallback. Watchers are removed when their cutouts disappear or FocusMode stops.
+* Hover hit-testing uses a cached window snapshot, refreshed on window events. Movement within the same window or empty desktop does not repaint. With app-wide focus, moving between windows of the same app also skips rebuilding the cutouts. Geometry updates read WindowServer bounds in one `hs.window.list(true)` call, avoiding per-window Accessibility reads during dragging; fades reuse cached cutouts, and unchanged canvas attributes are not rewritten.
+
+---
+
+## Measuring performance
+
+Drag updates remain capped at 60 fps, hover checks at the configured mouse interval, and standalone fades at 30 fps. When a geometry update is pending, it advances fades and renders both changes together. Geometry/fade rendering visits only affected displays. Screen bounds and app window membership are cached and invalidated on display/Space and window events respectively; hover detection and cutouts share a WindowServer snapshot for z-order and bounds, without Accessibility frame/screen reads. App window objects and standard-window classification are resolved lazily and cached. Drag snapshots are reused by subsequent hover checks.
+
+To profile a short session, run this in the Hammerspoon console:
+
+```lua
+spoon.FocusMode:performanceStats(true) -- discard earlier samples
+spoon.FocusMode.profilePerformance = true
+```
+
+Move the mouse between apps, then drag a window. Afterwards run:
+
+```lua
+spoon.FocusMode.profilePerformance = false
+print(hs.inspect(spoon.FocusMode:performanceStats()))
+```
+
+Use `print` explicitly: when a console command contains an assignment followed by `hs.inspect(...)`, the inspected string is otherwise discarded. Reading this report does not clear the samples; `:performanceStats(true)` explicitly reads and clears them.
+
+The report includes `hoverSnapshot`, `appWindowQueries`, `focusHoverQueries`, `watcherSync`, `windowServer`, and `canvasRender` when those stages ran. These are elapsed wall-clock timings, not CPU percentages. Stages can overlap: `windowServer` can be included in `hoverSnapshot` or `focusHoverQueries`, and `appWindowQueries` can be included in `focusHoverQueries`. Do not add all stage totals together. The `windowServer` stage now includes hover snapshots as well as drag snapshots. Compare the same interaction sequence and settings; use Activity Monitor for process CPU. Profiling is off by default and writes no per-event logs.
 
 ---
 
