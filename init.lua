@@ -31,6 +31,12 @@ obj.mouseUpdateThrottle           = 0.05
 --- Debounce for focus/move/resize event bursts (helps tilers like PaperWM settle frames)
 obj.eventSettleDelay              = 0.03
 
+--- Minimum interval between direct window move/resize redraws (seconds).
+obj.windowUpdateThrottle          = 1 / 60
+
+--- Collect aggregate wall-clock timings; inspect with :performanceStats().
+obj.profilePerformance            = false
+
 --- If true, only the single focused window is undimmed (not all windows of the focused app).
 --- Useful when you have multiple windows of the same app (e.g. Ghostty, Firefox).
 obj.perWindowFocus                = false
@@ -70,6 +76,19 @@ obj._mouseTimer                   = nil -- throttle timer for mouse
 obj._redrawTimer                  = nil -- debounce timer for redraw coalescing
 obj._menubar                      = nil -- hs.menubar indicator
 obj._running                      = false
+obj._geometryWatchers             = {}  -- windowID -> hs.uielement.watcher
+obj._geometryTimer                = nil -- bounded redraws during movement
+obj._lastGeometryUpdate           = nil
+obj._activeWindows                = {}
+obj._activeHoles                  = {}
+obj._renderState                  = {} -- last values written to each canvas
+obj._screenGeometry               = {} -- screenUUID -> cached workspace/full frames
+obj._screensDirty                 = true
+obj._performance                  = {}
+obj._mouseWindows                 = nil -- ordered hit-test snapshot, invalidated by window events
+obj._appWindowCache               = {} -- appPID -> standard window list
+obj._windowObjects                = {} -- appPID -> {windowID -> hs.window}
+obj._windowSnapshot               = nil -- shared WindowServer order and geometry
 
 -- Screenshot-awareness internals
 obj._suspended                    = false
@@ -83,7 +102,8 @@ obj._prevHoles                    = {}  -- screenUUID -> {winId -> rect} from la
 obj._retiringHoles                = {}  -- array of {uuid, winId, rect, alpha, createdAt, graceUntil}
 obj._fadeTimer                    = nil -- 30fps timer for animating retiring holes
 
--- Mouse-window cache (avoids repeated hs.window.orderedWindows calls)
+-- Last hovered target (avoids redraws when the undimmed selection is unchanged)
+obj._lastMouseAppId               = nil
 obj._lastMouseWinId               = nil
 obj._lastMouseWinFrame            = nil
 
@@ -94,35 +114,104 @@ local function copy(t)
     return r
 end
 
--- Utility: is window standard & visible (compat: avoid isOnScreen on older HS)
-local function isValidWindow(w)
-    if not w then return false end
-    if not w:isStandard() then return false end
-    if w:isMinimized() then return false end
-    if not w:application() then return false end
-    if not w:screen() then return false end
-    local f = w:frame()
-    local visible = (type(w.isVisible) == "function") and w:isVisible() or true
-    return f and f.w > 0 and f.h > 0 and visible
+-- Profiling is opt-in: no clock reads or per-event logging when disabled.
+function obj:_profileStart()
+    if self.profilePerformance then return hs.timer.absoluteTime() end
 end
 
--- Get window under mouse (topmost visible window containing point)
-local function windowUnderMouse()
-    local pt = (type(hs.mouse.absolutePosition) == "function" and hs.mouse.absolutePosition())
-        or hs.mouse.getAbsolutePosition()
+function obj:_profileFinish(name, started)
+    if not started then return end
+    local ms = (hs.timer.absoluteTime() - started) / 1e6
+    local stat = self._performance[name] or { calls = 0, totalMs = 0, maxMs = 0 }
+    stat.calls, stat.totalMs = stat.calls + 1, stat.totalMs + ms
+    stat.maxMs = math.max(stat.maxMs, ms)
+    self._performance[name] = stat
+end
 
-    -- Prefer strict z-order; filter for on-screen/visible via isValidWindow
-    local wins = hs.window.orderedWindows()
-    for _, w in ipairs(wins) do
-        if isValidWindow(w) then
-            local f = w:frame()
-            -- Robust point-in-rect check without relying on geometry helpers
-            if pt.x >= f.x and pt.x <= f.x + f.w and pt.y >= f.y and pt.y <= f.y + f.h then
-                return w
+--- FocusMode:performanceStats([reset]) -> table
+--- Return aggregate elapsed timings (not CPU percentages), optionally clearing them.
+function obj:performanceStats(reset)
+    local result = {}
+    for name, stat in pairs(self._performance) do
+        result[name] = { calls = stat.calls, totalMs = stat.totalMs,
+            averageMs = stat.totalMs / stat.calls, maxMs = stat.maxMs }
+    end
+    if reset then self._performance = {} end
+    return result
+end
+
+-- Share WindowServer geometry between hover detection, cutouts, and drag frames.
+function obj:_getWindowSnapshot(refresh)
+    if self._windowSnapshot and not refresh then return self._windowSnapshot end
+    local started = self:_profileStart()
+    local list = hs.window.list(true)
+    self:_profileFinish("windowServer", started)
+    if type(list) ~= "table" then return nil end
+    local snapshot = { ordered = {}, byId = {} }
+    for _, info in ipairs(list) do
+        local id, b = info.kCGWindowNumber, info.kCGWindowBounds
+        if type(id) == "number" and type(b) == "table"
+            and type(b.X) == "number" and type(b.Y) == "number"
+            and type(b.Width) == "number" and type(b.Height) == "number"
+            and b.Width > 0 and b.Height > 0 and info.kCGWindowAlpha ~= 0 then
+            local entry = { id = id, appId = info.kCGWindowOwnerPID,
+                frame = { x = b.X, y = b.Y, w = b.Width, h = b.Height } }
+            snapshot.ordered[#snapshot.ordered + 1] = entry
+            snapshot.byId[id] = entry
+        end
+    end
+    self._windowSnapshot = snapshot
+    self._mouseWindows = snapshot.ordered
+    return snapshot
+end
+
+-- Only resolve Accessibility objects for windows actually under the pointer.
+-- Standard-window classification is cached with app membership, never geometry.
+function obj:_windowUnderMouse()
+    local pt = hs.mouse.absolutePosition()
+    if not self._mouseWindows then
+        local started = self:_profileStart()
+        local snapshot = self:_getWindowSnapshot()
+        self:_profileFinish("hoverSnapshot", started)
+        if not snapshot then return nil end
+    end
+    for _, entry in ipairs(self._mouseWindows) do
+        local f = entry.frame
+        if pt.x >= f.x and pt.x <= f.x + f.w and pt.y >= f.y and pt.y <= f.y + f.h then
+            local pid = entry.appId
+            if pid then
+                if not self._windowObjects[pid] then
+                    -- WindowServer also lists system/non-app processes and stale PIDs.
+                    -- Resolving those directly logs an NSRunningApplication error on
+                    -- every hover check. Index real applications once per snapshot.
+                    local snapshot = self._windowSnapshot
+                    if not snapshot.applications then
+                        snapshot.applications = {}
+                        for _, app in ipairs(hs.application.runningApplications()) do
+                            snapshot.applications[app:pid()] = app
+                        end
+                    end
+                    local app = snapshot.applications[pid]
+                    if app then self:_windowsForApp(app) end
+                end
+                local window = self._windowObjects[pid] and self._windowObjects[pid][entry.id]
+                if window then return window, entry.id, pid end
             end
         end
     end
-    return nil
+    return nil, nil
+end
+
+-- Match a WindowServer rect to its largest intersecting display using cached bounds.
+function obj:_screenForFrame(frame)
+    local target, largest = nil, 0
+    for _, screen in pairs(self._screenGeometry) do
+        local f = screen.full
+        local area = math.max(0, math.min(frame.x + frame.w, f.x + f.w) - math.max(frame.x, f.x))
+            * math.max(0, math.min(frame.y + frame.h, f.y + f.h) - math.max(frame.y, f.y))
+        if area > largest then target, largest = screen, area end
+    end
+    return target
 end
 
 -- ------------- Screenshot awareness helpers -------------
@@ -145,6 +234,10 @@ end
 function obj:_setSuspended(flag)
     if self._suspended == flag then return end
     self._suspended = flag
+    self._mouseWindows = nil
+    self._appWindowCache = {}
+    self._windowObjects = {}
+    self._windowSnapshot = nil
     if flag then
         -- Entering suspend: stop any ongoing fades
         self._retiringHoles = {}
@@ -172,16 +265,20 @@ end
 
 -- Rebuild overlays for all screens if needed
 function obj:_ensureOverlays()
+    if not self._screensDirty then return end
     local screens = hs.screen.allScreens()
     local known = {}
 
     for _, s in ipairs(screens) do
         local uuid = s:getUUID()
         known[uuid] = true
+        local frame, full = s:frame(), s:fullFrame()
+        local previous = self._screenGeometry[uuid]
+        self._screenGeometry[uuid] = { uuid = uuid, frame = frame, full = full }
         if not self._overlays[uuid] then
-            local frame = s:frame() -- workspace frame (not fullFrame) so menubar/dock stay undimmed
+            -- Use the workspace frame so the menubar/dock stay undimmed.
             local cv = hs.canvas.new(frame)
-            cv:level(hs.canvas.windowLevels.overlay)
+            cv:level(hs.canvas.windowLevels.floating)
 
             -- Original behavior: join all Spaces + click-through
             local wb = hs.canvas.windowBehaviors
@@ -202,9 +299,13 @@ function obj:_ensureOverlays()
 
             if self._suspended then cv:hide() else cv:show() end
             self._overlays[uuid] = cv
+            self._renderState[uuid] = nil
         else
             -- Keep the canvas positioned to the current screen frame (if resolution changed)
-            self._overlays[uuid]:frame(s:frame())
+            if not previous or previous.frame.x ~= frame.x or previous.frame.y ~= frame.y
+                or previous.frame.w ~= frame.w or previous.frame.h ~= frame.h then
+                self._overlays[uuid]:frame(frame)
+            end
             -- Keep visibility consistent with suspend state
             if self._suspended then self._overlays[uuid]:hide() else self._overlays[uuid]:show() end
         end
@@ -215,65 +316,88 @@ function obj:_ensureOverlays()
         if not known[uuid] then
             cv:delete()
             self._overlays[uuid] = nil
+            self._renderState[uuid] = nil
+            self._screenGeometry[uuid] = nil
         end
     end
+    self._screensDirty = false
+end
+
+-- Cache standard-window membership; geometry comes from the shared snapshot.
+function obj:_windowsForApp(app)
+    local pid = app:pid()
+    if not self._appWindowCache[pid] then
+        local started = self:_profileStart()
+        local windows, byId = {}, {}
+        for _, window in ipairs(app:allWindows()) do
+            local id = window:id()
+            if id and window:isStandard() then
+                windows[#windows + 1] = window
+                byId[id] = window
+            end
+        end
+        self._appWindowCache[pid], self._windowObjects[pid] = windows, byId
+        self:_profileFinish("appWindowQueries", started)
+    end
+    return self._appWindowCache[pid]
 end
 
 -- Compute per-screen hole rectangles for windows to undim
 -- Returns: screenUUID -> array of {rect={x,y,w,h}, winId=number}
 function obj:_computeHolesPerScreen()
     local holes = {} -- screenUUID -> array of {rect, winId}
+    local windows = {} -- windows whose cutouts need direct geometry updates
     local frontApp = hs.application.frontmostApplication()
     local seen = {} -- winId -> true, prevents duplicate holes
+    if self._suspended then return holes, windows end
+    local snapshot = self:_getWindowSnapshot()
+    if not snapshot then return self._activeHoles, self._activeWindows end
 
     local function addHoleForWindow(w)
-        if not isValidWindow(w) then return end
+        if not w then return end
         local wid = w:id()
-        if not wid then return end
-        if seen[wid] then return end
+        if not wid or seen[wid] then return end
+        local entry = snapshot.byId[wid]
+        if not entry then return end -- hidden, minimized, or off-Space
+        local f = entry.frame
+        local screen = self:_screenForFrame(f)
+        if not screen then return end
         seen[wid] = true
-        local s = w:screen()
-        if not s then return end
-        local uuid = s:getUUID()
-        local sFrame = s:frame()
-        local f = w:frame()
+        local uuid = screen.uuid
+        windows[wid] = w
+        local sFrame = screen.frame
         local loc = { x = f.x - sFrame.x, y = f.y - sFrame.y, w = f.w, h = f.h }
         holes[uuid] = holes[uuid] or {}
         table.insert(holes[uuid], { rect = loc, winId = wid })
     end
 
-    -- If suspended (e.g., screenshot in progress), leave everything to macOS
-    if self._suspended then
-        return holes -- no holes -> overlay hidden anyway
-    end
-
     -- 1) Undim focused window(s)
     if self.perWindowFocus then
         local fw = hs.window.focusedWindow()
-        if fw and isValidWindow(fw) then addHoleForWindow(fw) end
+        if fw and fw:isStandard() then addHoleForWindow(fw) end
     else
         if frontApp then
-            for _, w in ipairs(frontApp:allWindows()) do
-                if isValidWindow(w) then addHoleForWindow(w) end
+            for _, w in ipairs(self:_windowsForApp(frontApp)) do
+                addHoleForWindow(w)
             end
         end
     end
 
     -- 2) Mouse-aware: undim window/app under the cursor
     if self.mouseDim then
-        local mw = windowUnderMouse()
+        local mw, wid, appId = self:_windowUnderMouse()
+        self._lastMouseAppId = appId
         if mw then
-            -- Cache the mouse window frame to avoid hs.window.orderedWindows on next move
-            self._lastMouseWinId = mw:id()
-            self._lastMouseWinFrame = mw:frame()
+            self._lastMouseWinId = wid
+            self._lastMouseWinFrame = snapshot.byId[wid].frame
 
             if self.perWindowFocus then
                 addHoleForWindow(mw)
             else
                 local app = mw:application()
                 if app then
-                    for _, w in ipairs(app:allWindows()) do
-                        if isValidWindow(w) then addHoleForWindow(w) end
+                    for _, w in ipairs(self:_windowsForApp(app)) do
+                        addHoleForWindow(w)
                     end
                 else
                     addHoleForWindow(mw)
@@ -285,7 +409,112 @@ function obj:_computeHolesPerScreen()
         end
     end
 
-    return holes
+    return holes, windows
+end
+
+-- Unlike window.filter's delayed movement events, these arrive during dragging.
+function obj:_scheduleGeometryRedraw()
+    if not self._running or self._suspended or self._geometryTimer then return end
+    local now = hs.timer.absoluteTime() / 1e9
+    local delay = self._lastGeometryUpdate and
+        math.max(0, self.windowUpdateThrottle - (now - self._lastGeometryUpdate)) or 0
+    self._geometryTimer = hs.timer.doAfter(delay, function()
+        self._geometryTimer = nil
+        if not self._running or self._suspended then return end
+        self._lastGeometryUpdate = hs.timer.absoluteTime() / 1e9
+        local dirty = self:_tickFade(true)
+        local geometryDirty = self:_redrawGeometry(true)
+        for uuid in pairs(geometryDirty) do dirty[uuid] = true end
+        if next(dirty) then self:_renderHoles(dirty) end
+    end)
+end
+
+-- Read actual on-screen bounds from WindowServer in one query. AX frame/screen
+-- reads can wait on the dragged app, so none belong in this latency-sensitive path.
+function obj:_redrawGeometry(deferRender)
+    local dirty = {}
+    if not next(self._activeWindows) then return dirty end
+    self:_ensureOverlays()
+    local snapshot = self:_getWindowSnapshot(true)
+    if not snapshot then return dirty end
+    local changed, updated = false, {}
+    for uuid, holes in pairs(self._activeHoles) do
+        for _, hole in ipairs(holes) do
+            local entry = snapshot.byId[hole.winId]
+            local f = entry and entry.frame
+            local target, largest = nil, 0
+            if f then
+                for _, screen in pairs(self._screenGeometry) do
+                    local sf = screen.full
+                    local area = math.max(0, math.min(f.x + f.w, sf.x + sf.w) - math.max(f.x, sf.x))
+                        * math.max(0, math.min(f.y + f.h, sf.y + sf.h) - math.max(f.y, sf.y))
+                    if area > largest or (area == largest and area > 0 and screen.uuid == uuid) then
+                        target, largest = screen, area
+                    end
+                end
+            end
+            local destination, rect = uuid, hole.rect
+            if target and self._overlays[target.uuid] then
+                destination = target.uuid
+                rect = { x = f.x - target.frame.x, y = f.y - target.frame.y, w = f.w, h = f.h }
+            end
+            local old = hole.rect
+            if destination ~= uuid or old.x ~= rect.x or old.y ~= rect.y or old.w ~= rect.w or old.h ~= rect.h then
+                if self._prevHoles[uuid] and self._prevHoles[uuid][hole.winId] then
+                    self._prevHoles[uuid][hole.winId] = nil
+                    self._prevHoles[destination] = self._prevHoles[destination] or {}
+                    self._prevHoles[destination][hole.winId] = rect
+                end
+                changed = true
+                dirty[uuid], dirty[destination] = true, true
+            end
+            updated[destination] = updated[destination] or {}
+            table.insert(updated[destination], { winId = hole.winId, rect = rect })
+        end
+    end
+    if changed then
+        self._activeHoles = updated
+        if not deferRender then self:_renderHoles(dirty) end
+    end
+    return dirty
+end
+
+function obj:_syncGeometryWatchers(windows)
+    for wid, watcher in pairs(self._geometryWatchers) do
+        if not windows[wid] then
+            watcher:stop()
+            self._geometryWatchers[wid] = nil
+        end
+    end
+    local events = hs.uielement.watcher
+    for wid, window in pairs(windows) do
+        if not self._geometryWatchers[wid] then
+            local watcher
+            local ok, err = pcall(function()
+                watcher = window:newWatcher(function(_, event, source)
+                    if self._geometryWatchers[wid] ~= source then return end
+                    if event == events.elementDestroyed then
+                        source:stop()
+                        self._geometryWatchers[wid] = nil
+                        self._mouseWindows = nil
+                        self._appWindowCache = {}
+                        self._windowObjects = {}
+                        self._windowSnapshot = nil
+                        self:_scheduleRedraw()
+                        return
+                    end
+                    self:_scheduleGeometryRedraw()
+                end)
+                if not watcher then return end
+                watcher:start({ events.windowMoved, events.windowResized, events.elementDestroyed })
+                self._geometryWatchers[wid] = watcher
+            end)
+            if not ok then
+                if watcher then watcher:stop() end
+                self._log.w("Could not watch window geometry: " .. tostring(err))
+            end
+        end
+    end
 end
 
 -- Debounced redraw scheduler (coalesce bursts from tilers into one repaint)
@@ -305,7 +534,14 @@ function obj:_redraw()
     if not self._running then return end
     self:_ensureOverlays()
 
-    local holesPerScreen = self:_computeHolesPerScreen()
+    local started = self:_profileStart()
+    local holesPerScreen, windows = self:_computeHolesPerScreen()
+    self:_profileFinish("focusHoverQueries", started)
+    started = self:_profileStart()
+    self:_syncGeometryWatchers(windows)
+    self:_profileFinish("watcherSync", started)
+    self._activeWindows = windows
+    self._activeHoles = holesPerScreen
     local fadeEnabled = (self.fadeOutDuration or 0) > 0 or (self.dimDelay or 0) > 0
 
     -- Build lookup of currently active window IDs
@@ -368,71 +604,103 @@ function obj:_redraw()
         self._retiringHoles = {}
     end
 
-    -- === Render all holes onto each canvas ===
-    for uuid, cv in pairs(self._overlays) do
-        local s = hs.screen.find(uuid)
-        if s then
-            local sFrame = s:frame()
-            cv[1].frame = { x = 0, y = 0, w = sFrame.w, h = sFrame.h }
-            cv[1].fillColor = { red = 0, green = 0, blue = 0, alpha = self.dimAlpha }
-        end
+    self:_renderHoles()
+end
 
-        -- Collect active holes (alpha=1) + retiring holes (fading alpha) for this screen
-        local allHoles = {}
-        local screenHoles = holesPerScreen[uuid] or {}
-        for _, h in ipairs(screenHoles) do
-            table.insert(allHoles, { rect = h.rect, alpha = 1.0 })
-        end
-        for _, rh in ipairs(self._retiringHoles) do
-            if rh.uuid == uuid then
-                table.insert(allHoles, { rect = rh.rect, alpha = rh.alpha })
+-- Rendering and fade animation do not need to rediscover focused/hovered windows.
+function obj:_renderHoles(dirty)
+    local started = self:_profileStart()
+    for uuid, cv in pairs(self._overlays) do
+        if not dirty or dirty[uuid] then
+            local state = self._renderState[uuid] or { holes = {} }
+            self._renderState[uuid] = state
+            local screen = self._screenGeometry[uuid]
+            if screen then
+                local sFrame = screen.frame
+                if state.width ~= sFrame.w or state.height ~= sFrame.h then
+                    cv[1].frame = { x = 0, y = 0, w = sFrame.w, h = sFrame.h }
+                    state.width, state.height = sFrame.w, sFrame.h
+                end
+                if state.dimAlpha ~= self.dimAlpha then
+                    cv[1].fillColor = { red = 0, green = 0, blue = 0, alpha = self.dimAlpha }
+                    state.dimAlpha = self.dimAlpha
+                end
+            end
+
+            -- Collect active holes (alpha=1) + retiring holes (fading alpha) for this screen
+            local allHoles = {}
+            local screenHoles = self._activeHoles[uuid] or {}
+            for _, h in ipairs(screenHoles) do
+                table.insert(allHoles, { rect = h.rect, alpha = 1.0 })
+            end
+            for _, rh in ipairs(self._retiringHoles) do
+                if rh.uuid == uuid then
+                    table.insert(allHoles, { rect = rh.rect, alpha = rh.alpha })
+                end
+            end
+
+            local numHoles = #allHoles
+            local existingHoles = #cv - 1
+
+            -- Canvas attribute writes trigger display work; update only changed values.
+            for i = 1, math.min(numHoles, existingHoles) do
+                local hole, previous = allHoles[i], state.holes[i]
+                local f = hole.rect
+                if not previous or previous.x ~= f.x or previous.y ~= f.y
+                    or previous.w ~= f.w or previous.h ~= f.h then
+                    cv[i + 1].frame = f
+                end
+                if not previous or previous.alpha ~= hole.alpha then
+                    cv[i + 1].fillColor = { red = 1, green = 1, blue = 1, alpha = hole.alpha }
+                end
+                if not previous or previous.radius ~= self.windowCornerRadius then
+                    cv[i + 1].roundedRectRadii = {
+                        xRadius = self.windowCornerRadius, yRadius = self.windowCornerRadius,
+                    }
+                end
+            end
+
+            -- Add new hole elements
+            for i = existingHoles + 1, numHoles do
+                cv:insertElement({
+                    type = "rectangle",
+                    action = "fill",
+                    fillColor = { red = 1, green = 1, blue = 1, alpha = allHoles[i].alpha },
+                    frame = allHoles[i].rect,
+                    roundedRectRadii = {
+                        xRadius = self.windowCornerRadius,
+                        yRadius = self.windowCornerRadius,
+                    },
+                    compositeRule = "destinationOut",
+                })
+            end
+
+            -- Remove excess hole elements (iterate backward for stable indices)
+            for i = existingHoles, numHoles + 1, -1 do
+                cv:removeElement(i + 1)
+            end
+            state.holes = {}
+            for i, hole in ipairs(allHoles) do
+                local f = hole.rect
+                state.holes[i] = { x = f.x, y = f.y, w = f.w, h = f.h,
+                    alpha = hole.alpha, radius = self.windowCornerRadius }
             end
         end
-
-        local numHoles = #allHoles
-        local existingHoles = #cv - 1
-
-        -- Update existing hole elements in-place
-        for i = 1, math.min(numHoles, existingHoles) do
-            cv[i + 1].frame = allHoles[i].rect
-            cv[i + 1].fillColor = { red = 1, green = 1, blue = 1, alpha = allHoles[i].alpha }
-            cv[i + 1].roundedRectRadii = {
-                xRadius = self.windowCornerRadius,
-                yRadius = self.windowCornerRadius,
-            }
-        end
-
-        -- Add new hole elements
-        for i = existingHoles + 1, numHoles do
-            cv:insertElement({
-                type = "rectangle",
-                action = "fill",
-                fillColor = { red = 1, green = 1, blue = 1, alpha = allHoles[i].alpha },
-                frame = allHoles[i].rect,
-                roundedRectRadii = {
-                    xRadius = self.windowCornerRadius,
-                    yRadius = self.windowCornerRadius,
-                },
-                compositeRule = "destinationOut",
-            })
-        end
-
-        -- Remove excess hole elements (iterate backward for stable indices)
-        for i = existingHoles, numHoles + 1, -1 do
-            cv:removeElement(i + 1)
-        end
     end
+    self:_profileFinish("canvasRender", started)
 end
 
 -- Fade timer callback: animate retiring holes alpha and clean up finished ones
-function obj:_tickFade()
+function obj:_tickFade(deferRender)
+    local dirty = {}
+    -- A pending geometry frame will advance fades and draw both in one pass.
+    if not deferRender and self._geometryTimer then return dirty end
     if #self._retiringHoles == 0 then
         if self._fadeTimer then self._fadeTimer:stop(); self._fadeTimer = nil end
-        return
+        return dirty
     end
 
     local now = hs.timer.secondsSinceEpoch()
-    local changed = false
 
     for i = #self._retiringHoles, 1, -1 do
         local h = self._retiringHoles[i]
@@ -447,23 +715,24 @@ function obj:_tickFade()
             end
             if newAlpha ~= h.alpha then
                 h.alpha = newAlpha
-                changed = true
+                dirty[h.uuid] = true
             end
         end
         if h.alpha <= 0 then
             table.remove(self._retiringHoles, i)
-            changed = true
+            dirty[h.uuid] = true
         end
     end
 
-    if changed then
-        self:_redraw()
+    if next(dirty) and not deferRender then
+        self:_renderHoles(dirty)
     end
 
     if #self._retiringHoles == 0 and self._fadeTimer then
         self._fadeTimer:stop()
         self._fadeTimer = nil
     end
+    return dirty
 end
 
 -- Mouse move handling (throttled); schedule redraw to follow cursor without clicks
@@ -471,17 +740,31 @@ function obj:_handleMouseMoved()
     if not self.mouseDim then return end
     if self._suspended then return end -- no-op while screenshots
 
-    -- Fast path: if mouse is still within the cached window frame, skip redraw
-    if self._lastMouseWinFrame then
-        local pt = (type(hs.mouse.absolutePosition) == "function" and hs.mouse.absolutePosition())
-            or hs.mouse.getAbsolutePosition()
-        local f = self._lastMouseWinFrame
-        if pt.x >= f.x and pt.x <= f.x + f.w and pt.y >= f.y and pt.y <= f.y + f.h then
-            return
-        end
+    local _, wid, appId = self:_windowUnderMouse()
+    if not self.perWindowFocus and appId and appId == self._lastMouseAppId then
+        self._lastMouseWinId = wid
+        return
     end
+    if wid ~= self._lastMouseWinId then
+        self:_scheduleRedraw()
+    end
+end
 
-    self:_scheduleRedraw()
+-- Drag events provide geometry updates even for apps that defer AX notifications.
+function obj:_handlePointerEvent(event)
+    if not self._running or self._suspended then return false end
+    local types = hs.eventtap.event.types
+    local kind = event:getType()
+    if kind == types.leftMouseDragged or kind == types.leftMouseUp then
+        self:_scheduleGeometryRedraw()
+    end
+    if kind ~= types.leftMouseDragged and self.mouseDim and not self._mouseTimer then
+        self._mouseTimer = hs.timer.doAfter(self.mouseUpdateThrottle, function()
+            self._mouseTimer = nil
+            self:_handleMouseMoved()
+        end)
+    end
+    return false
 end
 
 function obj:_startWatchers()
@@ -499,6 +782,10 @@ function obj:_startWatchers()
 
     local function onEvent()
         if self._suspended then return end
+        self._mouseWindows = nil
+        self._appWindowCache = {}
+        self._windowObjects = {}
+        self._windowSnapshot = nil
         self._lastMouseWinFrame = nil -- invalidate mouse cache on window changes
         self:_scheduleRedraw()
     end
@@ -512,9 +799,16 @@ function obj:_startWatchers()
     safeSubscribe(wf.windowUnminimized, onEvent)
     safeSubscribe(wf.windowDestroyed, onEvent)
     safeSubscribe(wf.windowCreated, onEvent)
+    safeSubscribe(wf.windowVisible, onEvent)
+    safeSubscribe(wf.windowNotVisible, onEvent)
 
     -- Screen watcher (resolution/display changes)
     self._screenWatcher = hs.screen.watcher.new(function()
+        self._screensDirty = true
+        self._mouseWindows = nil
+        self._appWindowCache = {}
+        self._windowObjects = {}
+        self._windowSnapshot = nil
         if self._suspended then return end
         self:_scheduleRedraw()
     end)
@@ -523,6 +817,11 @@ function obj:_startWatchers()
     -- Space change watcher: immediate redraw when switching Spaces
     -- Clear fade state to avoid ghost holes from previous space
     self._spaceWatcher = hs.spaces.watcher.new(function()
+        self._screensDirty = true
+        self._mouseWindows = nil
+        self._appWindowCache = {}
+        self._windowObjects = {}
+        self._windowSnapshot = nil
         if self._suspended then return end
         self._retiringHoles = {}
         self._prevHoles = {}
@@ -531,15 +830,10 @@ function obj:_startWatchers()
     end)
     self._spaceWatcher:start()
 
-    -- Mouse tracking (throttled)
-    self._mouseTap = hs.eventtap.new({ hs.eventtap.event.types.mouseMoved }, function(_, _)
-        if not self._mouseTimer then
-            self._mouseTimer = hs.timer.doAfter(self.mouseUpdateThrottle, function()
-                self._mouseTimer = nil
-                self:_handleMouseMoved()
-            end)
-        end
-        return false -- pass through
+    -- No timer for ordinary pointer motion when mouse dimming is disabled.
+    local types = hs.eventtap.event.types
+    self._mouseTap = hs.eventtap.new({ types.mouseMoved, types.leftMouseDragged, types.leftMouseUp }, function(event)
+        return self:_handlePointerEvent(event)
     end)
     self._mouseTap:start()
 
@@ -580,6 +874,22 @@ function obj:_startWatchers()
 end
 
 function obj:_stopWatchers()
+    if self._geometryTimer then
+        self._geometryTimer:stop()
+        self._geometryTimer = nil
+    end
+    self:_syncGeometryWatchers({})
+    self._lastGeometryUpdate = nil
+    self._lastMouseAppId = nil
+    self._activeWindows = {}
+    self._activeHoles = {}
+    self._renderState = {}
+    self._screenGeometry = {}
+    self._screensDirty = true
+    self._mouseWindows = nil
+    self._appWindowCache = {}
+    self._windowObjects = {}
+    self._windowSnapshot = nil
     if self._wf then
         self._wf:unsubscribeAll()
         self._wf = nil
