@@ -25,7 +25,10 @@ local fakeHS = {
     mouse = { absolutePosition = function() return point end },
     window = { list = function() scans = scans + 1; return list end,
         orderedWindows = function() error("must not enumerate all applications") end },
-    application = { applicationForPID = function(pid) assert(pid == 1); return app end },
+    application = {
+        runningApplications = function() return { app } end,
+        applicationForPID = function() error("must not resolve raw WindowServer PIDs") end,
+    },
 }
 local env = setmetatable({ hs = fakeHS }, { __index = _G })
 local obj = assert(loadfile("init.lua", "t", env))()
@@ -87,7 +90,7 @@ local third = window(3, {})
 local overlay = { id = function() return 99 end, isStandard = function() return false end }
 local otherApp = { pid = function() return 2 end, allWindows = function() return { overlay, third } end }
 third.application = function() return otherApp end
-fakeHS.application.applicationForPID = function(pid) return pid == 1 and app or otherApp end
+fakeHS.application.runningApplications = function() return { app, otherApp } end
 local originalList = list
 list = {
     { kCGWindowNumber = 99, kCGWindowOwnerPID = 2, kCGWindowBounds = { X = 0, Y = 0, Width = 1000, Height = 800 } },
@@ -119,4 +122,22 @@ fakeHS.window.list = function() return false end
 obj._windowSnapshot = nil
 obj._mouseWindows = nil
 assert(obj:_computeHolesPerScreen() == holes)
+-- Non-application/stale PIDs must never be resolved, even under repeated hover.
+local applicationScans = 0
+fakeHS.application.runningApplications = function()
+    applicationScans = applicationScans + 1
+    return { app, otherApp }
+end
+fakeHS.window.list = function()
+    return {
+        { kCGWindowNumber = 4000, kCGWindowOwnerPID = 400,
+            kCGWindowBounds = { X = 0, Y = 0, Width = 1000, Height = 800 } },
+        originalList[1],
+    }
+end
+obj._windowSnapshot, obj._mouseWindows = nil, nil
+obj._windowObjects, obj._appWindowCache = {}, {}
+point = { x = 50, y = 50 }
+for _ = 1, 1000 do assert(obj:_windowUnderMouse() == front) end
+assert(applicationScans == 1, "unknown PID must not cause repeated application lookups")
 print("mouse performance tests passed")

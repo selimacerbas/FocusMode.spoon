@@ -181,7 +181,17 @@ function obj:_windowUnderMouse()
             local pid = entry.appId
             if pid then
                 if not self._windowObjects[pid] then
-                    local app = hs.application.applicationForPID(pid)
+                    -- WindowServer also lists system/non-app processes and stale PIDs.
+                    -- Resolving those directly logs an NSRunningApplication error on
+                    -- every hover check. Index real applications once per snapshot.
+                    local snapshot = self._windowSnapshot
+                    if not snapshot.applications then
+                        snapshot.applications = {}
+                        for _, app in ipairs(hs.application.runningApplications()) do
+                            snapshot.applications[app:pid()] = app
+                        end
+                    end
+                    local app = snapshot.applications[pid]
                     if app then self:_windowsForApp(app) end
                 end
                 local window = self._windowObjects[pid] and self._windowObjects[pid][entry.id]
