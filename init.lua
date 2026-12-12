@@ -69,6 +69,14 @@ obj._mouseTap                     = nil -- hs.eventtap for mouse moved
 obj._mouseTimer                   = nil -- throttle timer for mouse
 obj._redrawTimer                  = nil -- debounce timer for redraw coalescing
 obj._menubar                      = nil -- hs.menubar indicator
+obj._settingsPanel                = nil -- persistent opacity/settings popover
+obj._settingsMenu                 = nil -- native macOS context menu
+obj._settingsDismissTap           = nil
+obj._settingsPressed              = nil
+obj._menubarMouseTap              = nil -- right clicks only; stays active while dimming is off
+obj._menubarMenuTimer             = nil
+obj._menubarRightClick            = false
+obj._lampIcons                    = nil -- cached template images
 obj._running                      = false
 
 -- Screenshot-awareness internals
@@ -626,61 +634,229 @@ function obj:_stopWatchers()
     self._lastMouseWinFrame = nil
 end
 
+-- Draw at menu-bar size; template images adapt to light and dark appearances.
+local function lampIcon(lit)
+    local cv = hs.canvas.new({ x = 0, y = 0, w = 20, h = 20 })
+    local ink = { white = 0, alpha = 1 }
+    local function line(points)
+        cv:insertElement({ type = "segments", action = "stroke", coordinates = points,
+            strokeColor = ink, strokeWidth = 1.5, closed = false })
+    end
+    -- Base, articulated arm, and downward-facing shade.
+    cv:insertElement({ type = "rectangle", action = "fill", fillColor = ink,
+        frame = { x = 2, y = 17, w = 11, h = 2 },
+        roundedRectRadii = { xRadius = 1, yRadius = 1 } })
+    line({ { x = 7, y = 17 }, { x = 4, y = 10 }, { x = 10, y = 4 }, { x = 13, y = 5 } })
+    cv:insertElement({ type = "segments", action = "fill", fillColor = ink, closed = true,
+        coordinates = { { x = 12, y = 3 }, { x = 15, y = 3 },
+            { x = 18, y = 8 }, { x = 9, y = 8 } } })
+    if lit then
+        line({ { x = 10, y = 10 }, { x = 9, y = 13 } })
+        line({ { x = 13.5, y = 10 }, { x = 13.5, y = 14 } })
+        line({ { x = 17, y = 10 }, { x = 18, y = 13 } })
+    end
+    local icon = cv:imageFromCanvas()
+    cv:delete()
+    return icon:setSize({ w = 20, h = 20 })
+end
+
+-- Hammerspoon 1's frame() wrapper flips Cocoa's global y coordinate using
+-- mainScreen's height. That is wrong when the focused display isn't primary.
+-- Convert the native frame with the primary height, as popupMenu itself does.
+function obj:_menubarFrame()
+    if not self._menubar then return nil end
+    if type(self._menubar._frame) ~= "function" then return self._menubar:frame() end
+    local frame = self._menubar:_frame()
+    if not frame then return nil end
+    local primary = hs.screen.primaryScreen():fullFrame()
+    return { x = frame.x, y = primary.h - frame.y - frame.h, w = frame.w, h = frame.h }
+end
+
+function obj:_hideSettingsPanel()
+    if self._settingsDismissTap then self._settingsDismissTap:stop(); self._settingsDismissTap = nil end
+    if self._settingsPanel then self._settingsPanel:delete(); self._settingsPanel = nil end
+    self._settingsPressed = nil
+end
+
+function obj:_adjustDimmer(delta)
+    self.dimAlpha = math.max(0, math.min(0.95, math.floor((self.dimAlpha + delta) * 100 + 0.5) / 100))
+    -- Opacity changes need no focus queries or fade-state updates.
+    for _, cv in pairs(self._overlays) do
+        cv[1].fillColor = { red = 0, green = 0, blue = 0, alpha = self.dimAlpha }
+    end
+    self:_refreshSettingsPanel()
+end
+
+function obj:_refreshSettingsPanel()
+    local panel = self._settingsPanel
+    if not panel then return end
+    local elements = {}
+    local function rect(id, x, y, w, h, color, clickable)
+        elements[#elements + 1] = { id = id, type = "rectangle", action = "fill",
+            frame = { x = x, y = y, w = w, h = h }, fillColor = color,
+            roundedRectRadii = { xRadius = 5, yRadius = 5 },
+            trackMouseDown = clickable or false, trackMouseUp = clickable or false }
+    end
+    local function text(id, value, x, y, w, size, clickable)
+        elements[#elements + 1] = { id = id, type = "text", text = value,
+            frame = { x = x, y = y, w = w, h = 24 }, textSize = size or 13,
+            textColor = { white = 0.95 }, textAlignment = "center",
+            trackMouseDown = clickable or false, trackMouseUp = clickable or false }
+    end
+    local function button(id, label, x, y, w)
+        rect(id, x, y, w, 30, { white = 0.25 }, true)
+        text(id .. "_label", label, x, y + 5, w, 13, true)
+    end
+    rect("background", 0, 0, 260, 142, { white = 0.13, alpha = 0.98 })
+    text("heading", "Adjust Dimmer", 12, 10, 236, 14)
+    text("opacity", string.format("Dim opacity  %d%%", math.floor(self.dimAlpha * 100 + 0.5)), 12, 39, 236)
+    rect("track", 20, 68, 220, 8, { white = 0.3 })
+    if self.dimAlpha > 0 then
+        rect("fill", 20, 68, 220 * self.dimAlpha / 0.95, 8, { red = 0.45, green = 0.7, blue = 1 })
+    end
+    button("minus", "−  Less", 16, 94, 110)
+    button("plus", "+  More", 134, 94, 110)
+    panel:replaceElements(elements)
+end
+
+function obj:_showSettingsMenu()
+    self:_hideSettingsPanel()
+    if not self._settingsMenu then self._settingsMenu = hs.menubar.new(false) end
+    if not self._settingsMenu then return end
+    local state = self._running and "on" or "off"
+    self._settingsMenu:setMenu({
+        { title = "Toggle Mouse Dimmer " .. (self.mouseDim and "✓" or "✗"), fn = function()
+            self.mouseDim = not self.mouseDim
+            if self._running and not self._suspended then self:_scheduleRedraw() end
+        end },
+        { title = "Toggle Per-Window Focus " .. (self.perWindowFocus and "✓" or "✗"), fn = function()
+            self.perWindowFocus = not self.perWindowFocus
+            if self._running and not self._suspended then self:_scheduleRedraw() end
+        end },
+        { title = "-" },
+        { title = "Adjust Dimmer…", fn = function() self:_showDimmerPanel() end },
+        { title = "-" },
+        { title = "FocusMode is " .. state, disabled = true },
+        { title = self._running and "Turn off FocusMode" or "Turn on FocusMode", fn = function() self:toggle() end },
+    })
+    local anchor = self:_menubarFrame()
+    if not anchor then return end
+    self._settingsMenu:popupMenu({ x = anchor.x, y = anchor.y + anchor.h })
+end
+
+function obj:_showDimmerPanel()
+    local anchor = self:_menubarFrame()
+    if not anchor then return end
+    self:_hideSettingsPanel()
+    local frame = { x = anchor.x, y = anchor.y + anchor.h + 4, w = 260, h = 142 }
+    for _, screen in ipairs(hs.screen.allScreens()) do
+        local bounds = screen:fullFrame()
+        local cx, cy = anchor.x + anchor.w / 2, anchor.y + anchor.h / 2
+        if cx >= bounds.x and cx < bounds.x + bounds.w and cy >= bounds.y and cy < bounds.y + bounds.h then
+            frame.x = math.max(bounds.x + 4, math.min(frame.x, bounds.x + bounds.w - frame.w - 4))
+            frame.y = math.max(bounds.y + 4, math.min(frame.y, bounds.y + bounds.h - frame.h - 4))
+            break
+        end
+    end
+    local panel = hs.canvas.new(frame)
+    self._settingsPanel = panel
+    panel:level(hs.canvas.windowLevels.popUpMenu)
+    panel:clickActivating(false)
+    panel:mouseCallback(function(_, message, id)
+        local action = type(id) == "string" and id:gsub("_label$", "") or nil
+        if message == "mouseDown" then self._settingsPressed = action; return end
+        if message ~= "mouseUp" then return end
+        local pressed = self._settingsPressed
+        self._settingsPressed = nil
+        if not pressed or action ~= pressed then return end
+        if action == "minus" then self:_adjustDimmer(-0.05); return
+        elseif action == "plus" then self:_adjustDimmer(0.05); return
+        end
+        self:_refreshSettingsPanel()
+    end)
+    self:_refreshSettingsPanel()
+    panel:show()
+    local types = hs.eventtap.event.types
+    self._settingsDismissTap = hs.eventtap.new({ types.leftMouseDown, types.rightMouseDown, types.keyDown }, function(event)
+        if event:getType() == types.keyDown then
+            if event:getKeyCode() == hs.keycodes.map.escape then self:_hideSettingsPanel(); return true end
+            return false
+        end
+        local point = event:location()
+        if point.x < frame.x or point.x >= frame.x + frame.w or point.y < frame.y or point.y >= frame.y + frame.h then
+            self:_hideSettingsPanel()
+        end
+        return false -- outside clicks still reach their destination
+    end)
+    self._settingsDismissTap:start()
+end
+
+function obj:_startMenubarMouseTap()
+    if self._menubarMouseTap then return end
+    local types = hs.eventtap.event.types
+    self._menubarMouseTap = hs.eventtap.new({ types.rightMouseDown, types.rightMouseUp }, function(event)
+        local frame = self:_menubarFrame()
+        local point = event:location()
+        local inside = frame and point.x >= frame.x and point.x < frame.x + frame.w
+            and point.y >= frame.y and point.y < frame.y + frame.h
+        if event:getType() == types.rightMouseDown then
+            self._menubarRightClick = not not inside
+            return self._menubarRightClick
+        end
+        if not self._menubarRightClick then return false end
+        self._menubarRightClick = false
+        if inside then
+            if self._menubarMenuTimer then self._menubarMenuTimer:stop() end
+            -- Create the popover after the input event finishes.
+            self._menubarMenuTimer = hs.timer.doAfter(0, function()
+                self._menubarMenuTimer = nil
+                self:_showSettingsMenu()
+            end)
+        end
+        return true
+    end)
+    self._menubarMouseTap:start()
+end
+
 function obj:_showMenubar()
-    if self._menubar then return end
+    if self._menubar then
+        self:_updateMenubarTooltip()
+        return
+    end
     self._menubar = hs.menubar.new()
     if not self._menubar then return end
-    self._menubar:setTitle("FM")
     self:_updateMenubarTooltip()
-    self._menubar:setMenu(function()
-        local items = {
-            { title = "FocusMode is " .. (self._suspended and "PAUSED" or "ON"), disabled = true },
-            {
-                title = "Mouse Dimming " .. (self.mouseDim and "✓" or "✗"),
-                fn = function()
-                    self.mouseDim = not self.mouseDim
-                    if not self._suspended then self:_scheduleRedraw() end
-                end
-            },
-            {
-                title = "Per-Window Focus " .. (self.perWindowFocus and "✓" or "✗"),
-                fn = function()
-                    self.perWindowFocus = not self.perWindowFocus
-                    if not self._suspended then self:_scheduleRedraw() end
-                end
-            },
-            { title = "Dim Opacity: " .. string.format("%.2f", self.dimAlpha),   disabled = true },
-            {
-                title = "Brighter (+)",
-                fn = function()
-                    self.dimAlpha = math.max(0.00, self.dimAlpha - 0.05)
-                    if not self._suspended then self:_scheduleRedraw() end
-                end
-            },
-            {
-                title = "Dimmer (−)",
-                fn = function()
-                    self.dimAlpha = math.min(0.95, self.dimAlpha + 0.05)
-                    if not self._suspended then self:_scheduleRedraw() end
-                end
-            },
-            { title = "—", disabled = true },
-            { title = "Stop FocusMode (⌃⌥⌘ O)", fn = function() self:stop() end },
-        }
-        return items
+    self._menubar:setClickCallback(function(modifiers)
+        if modifiers and (modifiers.alt or modifiers.ctrl) then
+            self:_showSettingsMenu()
+        else
+            self:toggle()
+        end
     end)
+    self:_startMenubarMouseTap()
 end
 
 function obj:_updateMenubarTooltip()
     if not self._menubar then return end
-    if self._suspended then
-        self._menubar:setTooltip("FocusMode paused (screenshot)")
-    else
-        self._menubar:setTooltip("FocusMode active")
+    if not self._lampIcons then
+        self._lampIcons = { lit = lampIcon(true), unlit = lampIcon(false) }
     end
+    self._menubar:setIcon(self._running and self._lampIcons.unlit or self._lampIcons.lit, true)
+    self:_refreshSettingsPanel()
 end
 
 function obj:_hideMenubar()
+    if self._menubarMouseTap then
+        self._menubarMouseTap:stop()
+        self._menubarMouseTap = nil
+    end
+    if self._menubarMenuTimer then
+        self._menubarMenuTimer:stop()
+        self._menubarMenuTimer = nil
+    end
+    self._menubarRightClick = false
+    self:_hideSettingsPanel()
+    if self._settingsMenu then self._settingsMenu:delete(); self._settingsMenu = nil end
     if self._menubar then
         self._menubar:delete()
         self._menubar = nil
@@ -709,18 +885,19 @@ function obj:start()
 end
 
 --- FocusMode:stop()
---- Stops the dimming and removes overlays/watchers/menubar.
+--- Stops dimming and removes overlays/watchers, keeping the lamp available to restart.
 function obj:stop()
     if not self._running then return self end
     self._running = false
     self:_stopWatchers()
+    self._suspended = false
     self._prevHoles = {}
     self._retiringHoles = {}
     for uuid, cv in pairs(self._overlays) do
         cv:delete()
         self._overlays[uuid] = nil
     end
-    self:_hideMenubar()
+    self:_updateMenubarTooltip()
     self._log.i("FocusMode stopped")
     return self
 end

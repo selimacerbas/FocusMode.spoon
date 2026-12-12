@@ -1,7 +1,7 @@
 
 # FocusMode.spoon
 
-A Hammerspoon Spoon that helps you stay in flow by **dimming everything except what you’re working on**. It supports multiple displays, shows a tiny **“FM”** menu bar indicator when active, and can also keep the **app under your mouse cursor** undimmed (even if it’s not focused).
+A Hammerspoon Spoon that helps you stay in flow by **dimming everything except what you’re working on**. It supports multiple displays, shows a clickable **desk lamp** in the menu bar, and can also keep the **app under your mouse cursor** undimmed (even if it’s not focused).
 
 > You might be also interested in these repos;
 > [PaperWM](https://github.com/mogenson/PaperWM.spoon)
@@ -25,7 +25,7 @@ A Hammerspoon Spoon that helps you stay in flow by **dimming everything except w
 * **Mouse-aware dimming** *(optional)*: the app under your cursor stays undimmed while you hover.
 * **Multi-display support**: per-screen overlays.
 * **Click-through overlays**: your clicks go straight to the apps underneath.
-* **Menu bar indicator**: "FM" icon with quick toggles and brightness controls.
+* **Desk-lamp toggle**: click to enable/disable dimming; right-click for settings and brightness controls.
 * **Screenshot awareness**: automatically hides overlays during screenshots (⌘⇧3/4/5/6).
 * **Space-change handling**: immediate redraw when switching Spaces — no stale holes.
 * **PaperWM-friendly**: debounced redraws for smooth transitions when tiling or switching.
@@ -96,10 +96,11 @@ spoon.FocusMode:start()
 
 **Menu bar**
 
-* Shows **FM** when running.
-* Toggle **Mouse Dimming**.
-* Adjust brightness with **Brighter (+)** / **Dimmer (−)**.
-* Stop FocusMode.
+* Click the **desk lamp** to turn FocusMode on or off. It remains visible while FocusMode is off.
+* **Unlit lamp:** FocusMode is on. **Lit lamp (with rays):** FocusMode is off. Screenshot pauses keep the unlit icon and show the paused state in the settings menu.
+* **Right-click** the lamp (Control-click or Option-click also works) to open a standard macOS context menu. Choose **Adjust Dimmer…** to open a separate pop-up; **− / +** adjust dim opacity in 5-percentage-point steps, with a percentage readout and visual bar. The dimmer pop-up stays open while adjusting.
+* The context menu also includes Mouse Dimming, Per-Window Focus, and on/off controls.
+* Start/stop hotkeys update the lamp and open controls too.
 
 ---
 
@@ -128,7 +129,7 @@ Set these before `:start()` in `init.lua`.
 ## 🧩 API (public)
 
 * `spoon.FocusMode:start()` – Start overlays and watchers.
-* `spoon.FocusMode:stop()` – Stop and clean up.
+* `spoon.FocusMode:stop()` – Stop dimming and clean up overlays/watchers; retain the lamp so it can restart FocusMode.
 * `spoon.FocusMode:toggle()` – Toggle running state.
 * `spoon.FocusMode:bindHotkeys({ start = {...}, stop = {...} })` – Rebind hotkeys.
 
