@@ -77,6 +77,7 @@ obj._menubarMouseTap              = nil -- right clicks only; stays active while
 obj._menubarMenuTimer             = nil
 obj._menubarRightClick            = false
 obj._lampIcons                    = nil -- cached template images
+obj._hotkeys                      = {} -- bindings owned by this Spoon
 obj._running                      = false
 
 -- Screenshot-awareness internals
@@ -723,8 +724,10 @@ function obj:_showSettingsMenu()
     self:_hideSettingsPanel()
     if not self._settingsMenu then self._settingsMenu = hs.menubar.new(false) end
     if not self._settingsMenu then return end
-    local state = self._running and "on" or "off"
+    local state = self._running and "enabled" or "disabled"
     self._settingsMenu:setMenu({
+        { title = "FocusMode is " .. state, disabled = true },
+        { title = "-" },
         { title = "Toggle Mouse Dimmer " .. (self.mouseDim and "✓" or "✗"), fn = function()
             self.mouseDim = not self.mouseDim
             if self._running and not self._suspended then self:_scheduleRedraw() end
@@ -736,8 +739,7 @@ function obj:_showSettingsMenu()
         { title = "-" },
         { title = "Adjust Dimmer…", fn = function() self:_showDimmerPanel() end },
         { title = "-" },
-        { title = "FocusMode is " .. state, disabled = true },
-        { title = self._running and "Turn off FocusMode" or "Turn on FocusMode", fn = function() self:toggle() end },
+        { title = "Quit FocusMode", fn = function() self:quit() end },
     })
     local anchor = self:_menubarFrame()
     if not anchor then return end
@@ -868,6 +870,7 @@ end
 --- FocusMode:start()
 --- Starts the dimming overlays and watchers.
 function obj:start()
+    if self._quit then return self end
     if self._running then return self end
     self._running = true
 
@@ -902,6 +905,18 @@ function obj:stop()
     return self
 end
 
+--- FocusMode:quit()
+--- Fully disables FocusMode and removes its UI and hotkeys until the Spoon is reloaded.
+function obj:quit()
+    self:stop()
+    self:_hideMenubar()
+    for _, hotkey in pairs(self._hotkeys) do hotkey:delete() end
+    self._hotkeys = {}
+    self._quit = true
+    self._log.i("FocusMode quit")
+    return self
+end
+
 --- FocusMode:toggle()
 function obj:toggle()
     if self._running then return self:stop() else return self:start() end
@@ -913,7 +928,11 @@ function obj:bindHotkeys(mapping)
         start = function() self:start() end,
         stop  = function() self:stop() end,
     }
-    hs.spoons.bindHotkeysToSpec(def, mapping)
+    for _, hotkey in pairs(self._hotkeys) do hotkey:delete() end
+    self._hotkeys = {}
+    for name, spec in pairs(mapping) do
+        if def[name] then self._hotkeys[name] = hs.hotkey.bindSpec(spec, spec.message, def[name]) end
+    end
     return self
 end
 
