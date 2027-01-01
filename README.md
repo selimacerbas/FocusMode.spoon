@@ -22,7 +22,7 @@ A Hammerspoon Spoon that helps you stay in flow by **dimming everything except w
 ## ✨ Features
 
 * **Focus dimming**: all non-focused app windows are dimmed.
-* **Mouse-aware dimming** *(optional)*: the app under your cursor stays undimmed while you hover.
+* **Mouse-aware dimming** *(optional)*: the app under your cursor stays undimmed while you hover (after a focus change, once the cursor has moved).
 * **Multi-display support**: per-screen overlays.
 * **Click-through overlays**: your clicks go straight to the apps underneath.
 * **Menu bar indicator**: "FM" icon with quick toggles and brightness controls.

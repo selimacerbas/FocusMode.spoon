@@ -2,18 +2,28 @@
 -- moves by hand. It needs no Hammerspoon and starts none. From the root of the repository, either of:
 --   nvim --headless --clean -l tests/focusmode-check.lua
 --   lua tests/focusmode-check.lua        (Lua 5.4, as in Hammerspoon)
--- Each case prints "ok <name>" or "RED <name>: <why>", and the run exits 1 where any reds. Two variables may point it
--- elsewhere:
+-- Each case prints "ok <name>" or "RED <name>: <why>", and the run exits 1 where any reds. Where it finds no spoon
+-- it runs no case, says so and exits 2. Two variables may point it elsewhere:
 --   FM_SPOON   the init.lua to hold; without it, the one of this repository
 --   FM_FILTER  Hammerspoon's window_filter.lua, read for its event names (as text, never run); without it, the one of the
 --              installed app, and on a machine without the app the list below
--- What the spoon may not reach: the stand-in raises on a name of hs it does not fake, so a shell, task, file, pasteboard
--- or network call through hs reds the case that makes it. Of Lua's own library, the calls of OFF_LIMITS below raise while a
--- case runs, the loading of the spoon among it, and red the case even where the spoon catches the raise. Nothing else of
--- Lua's is held.
+-- What the spoon may not reach: of hs, a name the stand-in does not fake, such as hs.execute, hs.pasteboard or hs.http; of
+-- Lua's own library, the calls of OFF_LIMITS below. Each raises while a case runs, the loading of the spoon among it, and
+-- reds the case even where the spoon catches the raise. Not held so: the rest of Lua's library; hs.window.filter, the canvas
+-- behaviours and the key codes, which answer nil for a name they lack; and the methods of what hs hands out, such as a
+-- window, a canvas or a timer.
 local SELF = debug.getinfo(1, "S").source:gsub("^@", "")
 local HERE = debug.getinfo(1, "S").short_src .. ":" -- how an error raised at a line of this file begins
 local SPOON = os.getenv("FM_SPOON") or ((SELF:match("^(.*[/\\])tests[/\\][^/\\]*$") or "") .. "init.lua")
+do
+  local f = io.open(SPOON, "rb")
+  if not f then
+    io.stderr:write("focusmode-check: " .. (os.getenv("FM_SPOON") and "FM_SPOON names a file that cannot be read: " .. SPOON
+      or "no spoon at " .. SPOON .. ". Run tests/focusmode-check.lua from the root of the repository.") .. "\n")
+    os.exit(2)
+  end
+  f:close()
+end
 
 local function slurp(path)
   local f = assert(io.open(path, "rb"))
@@ -47,29 +57,38 @@ do
   end
 end
 
--- The calls of Lua's own that run a program or touch a file. This file's reads are over before the first case.
-local OFF_LIMITS = { os = { "execute", "remove", "rename" },
+-- The calls of Lua's own that run a program, touch a file or load a module. This file's own are over before the first case.
+local OFF_LIMITS = { _G = { "require" }, os = { "execute", "remove", "rename" },
   io = { "popen", "open", "lines", "input", "output", "tmpfile" } }
 
--- Runs fn with those calls refused and puts them back; returns as pcall does, and the names that were called.
+-- What the running case reached and may not, each name once: a raise alone would be lost where the spoon catches it.
+local reached = {}
+local function refuse(name, why)
+  if not reached[name] then reached[name] = true; reached[#reached + 1] = name end
+  error(why, 3)
+end
+
+-- Runs fn with those calls refused and puts them back; returns as pcall does. What fn reached is in reached.
 local function held(fn)
-  local was, called = {}, {}
+  local was = {}
+  reached = {}
   for lib, names in pairs(OFF_LIMITS) do
     for _, name in ipairs(names) do
       was[#was + 1] = { _G[lib], name, _G[lib][name] }
-      _G[lib][name] = function()
-        called[#called + 1] = lib .. "." .. name
-        error("the spoon may not call " .. lib .. "." .. name, 2)
-      end
+      local full = (lib == "_G" and "" or lib .. ".") .. name
+      _G[lib][name] = function() refuse(full, "the spoon may not call " .. full) end
     end
   end
   local ok, why = pcall(fn)
   for _, w in ipairs(was) do w[1][w[2]] = w[3] end
-  return ok, why, called
+  return ok, why
 end
 
 local function strict(label, t)
-  return setmetatable(t, { __index = function(_, k) error("the stand-in fakes no " .. label .. "." .. tostring(k), 2) end })
+  return setmetatable(t, { __index = function(_, k)
+    local full = label .. "." .. tostring(k)
+    refuse(full, "the stand-in fakes no " .. full)
+  end })
 end
 
 -- ---- the world of one case ----
@@ -271,7 +290,7 @@ local function build_hs(opts)
       return { i = quiet, d = quiet, w = function(m) table.insert(W.warned, tostring(m)) end, e = quiet }
     end }),
     canvas = strict("hs.canvas", {
-      windowLevels = strict("windowLevels", { overlay = "level:overlay", floating = "level:floating" }),
+      windowLevels = strict("hs.canvas.windowLevels", { overlay = "level:overlay", floating = "level:floating" }),
       windowBehaviors = { canJoinAllSpaces = "joins", ignoresMouseEvents = nil },
       new = function(f)
         local cv = setmetatable({ _frame = f, _shown = false }, { __index = canvas_methods })
@@ -313,7 +332,8 @@ local function build_hs(opts)
       return { x = W.mouse.x, y = W.mouse.y }
     end }),
     eventtap = strict("hs.eventtap", {
-      event = strict("hs.eventtap.event", { types = strict("types", { mouseMoved = "mouseMoved", keyDown = "keyDown" }) }),
+      event = strict("hs.eventtap.event", {
+        types = strict("hs.eventtap.event.types", { mouseMoved = "mouseMoved", keyDown = "keyDown" }) }),
       new = function(types, fn)
         local t = { types = types, fn = fn, on = false }
         function t:start() self.on = true; return self end
@@ -370,10 +390,16 @@ local function focus(app, win)
   emit("windowFocused")
 end
 
+-- Does this tap listen to that type of event?
+local function hears(tap, kind)
+  for _, t in ipairs(tap.types) do if t == kind then return true end end
+  return false
+end
+
 -- The pointer goes somewhere, and the spoon's tap hears it. Writing W.mouse alone moves it unheard, as a program does.
 local function point(x, y)
   W.mouse = { x = x, y = y }
-  for _, t in ipairs(W.taps) do if t.on and t.types[1] == "mouseMoved" then t.fn() end end
+  for _, t in ipairs(W.taps) do if t.on and hears(t, "mouseMoved") then t.fn() end end
 end
 
 -- What a filter of visible windows, as the spoon's is, tells when an app hides and comes back. windowUnhidden and
@@ -402,15 +428,17 @@ local function canvas(i) return W.canvases[i or 1] end
 
 local function holes(i) return cut(canvas(i)) end
 
+-- A key goes down. Returns true where any started tap consumed it, whichever was asked last, and nil where none listens.
 local function key(code, flags)
-  local r
+  local consumed
   for _, t in ipairs(W.taps) do
-    if t.on and t.types[1] == "keyDown" then
-      r = t.fn({ getFlags = function() return flags or { cmd = true, shift = true } end,
+    if t.on and hears(t, "keyDown") then
+      local answer = t.fn({ getFlags = function() return flags or { cmd = true, shift = true } end,
         getKeyCode = function() return code end })
+      consumed = consumed or answer
     end
   end
-  return r
+  return consumed
 end
 
 local function app_event(kind, app)
@@ -437,8 +465,8 @@ end
 local failed, count = 0, 0
 local function case(name, fn)
   count = count + 1
-  local ok, why, called = held(fn)
-  if ok and called[1] then ok, why = false, "the spoon called " .. table.concat(called, ", ") end
+  local ok, why = held(fn)
+  if ok and reached[1] then ok, why = false, "the spoon reached " .. table.concat(reached, ", ") end
   if ok then print("ok " .. name)
   else
     failed = failed + 1
@@ -464,7 +492,7 @@ case("first-paint", function()
   eq(W.menubar.title, "FM", "the menubar title")
   eq(W.menubar.tip, "FocusMode active", "the tooltip")
   W.mouse = { x = 1000, y = 400 }
-  for _, t in ipairs(W.taps) do if t.types[1] == "mouseMoved" then eq(t.fn(), false, "the mouse tap passes") end end
+  for _, t in ipairs(W.taps) do if hears(t, "mouseMoved") then eq(t.fn(), false, "the mouse tap passes") end end
   advance(0.2)
   eq(holes(), A_HOLES .. " " .. B_HOLE, "the holes with the mouse over B")
 end)
@@ -570,6 +598,20 @@ case("shot-app-told", function()
   eq(dim(), true, "the dim under another app")
   app_event("activated", new_app("Grab", "old.grab"))
   eq(dim(), false, "the dim under the app told by name")
+end)
+case("taps-and-what-they-hear", function()
+  for _, aware in ipairs({ true, false }) do
+    world({ set = { screenshotAware = aware } })
+    local taps = {}
+    for _, t in ipairs(W.taps) do
+      local types = {}
+      for _, kind in ipairs(t.types) do types[#types + 1] = tostring(kind) end
+      if t.on then taps[#taps + 1] = table.concat(types, "+") end
+    end
+    table.sort(taps)
+    eq(table.concat(taps, ", "), aware and "keyDown, mouseMoved" or "mouseMoved",
+      "the event types of each tap started, screenshotAware " .. tostring(aware))
+  end
 end)
 case("shot-unaware", function()
   world({ set = { screenshotAware = false } })
@@ -997,13 +1039,16 @@ case("pointer-at-rest-lights-nothing-after-a-focus-change", function()
 end)
 case("pointer-lights-from-its-first-move", function()
   for _, per in ipairs({ false, true }) do
-    world({ set = { perWindowFocus = per } })
-    point(100, 400); advance(1)
-    focus(W.b, W.w3); advance(1)
-    point(101, 400); advance(0.09)
-    eq(holes(), (per and "10,10,600,800 " or A_HOLES .. " ") .. B_HOLE, "the holes after a move inside one window")
-    point(1000, 400); advance(1)
-    eq(holes(), B_HOLE, "the holes with the pointer over the focused app")
+    for _, to in ipairs({ { 101, 400, "across" }, { 100, 401, "down" } }) do
+      world({ set = { perWindowFocus = per } })
+      point(100, 400); advance(1)
+      focus(W.b, W.w3); advance(1)
+      point(to[1], to[2]); advance(0.09)
+      eq(holes(), (per and "10,10,600,800 " or A_HOLES .. " ") .. B_HOLE,
+        "the holes after a move " .. to[3] .. " inside one window")
+      point(1000, 400); advance(1)
+      eq(holes(), B_HOLE, "the holes with the pointer over the focused app")
+    end
   end
 end)
 case("pointer-moved-just-before-the-focus-change", function()
@@ -1142,6 +1187,7 @@ case("refresh-draws-at-once", function()
   local FM = world({ set = { fadeOutDuration = 0 } })
   W.w1.f = rect(700, 35, 600, 800)
   eq(FM:refresh(), FM, "what refresh returns")
+  eq(dim(), true, "the dim right after refresh")
   eq(holes(), "620,10,300,800 700,10,600,800", "the holes, no timer fired")
   point(650, 400); advance(1); focus(W.b, W.w3); advance(1)
   FM:refresh()
@@ -1152,6 +1198,7 @@ case("refresh-under-a-fade-draws-at-once", function()
   focus(W.b, W.w3); advance(0.1)
   W.w3.f = rect(300, 35, 400, 800)
   FM:refresh()
+  eq(dim(), true, "the dim right after refresh")
   eq(holes(), "10,10,600,800~ 300,10,400,800 620,10,300,800~", "the holes, the focused window moved and nothing told")
   eq(pending(1 / 30), 1, "fade timers pending")
   advance(0.5)
@@ -1207,13 +1254,25 @@ case("grace-period-follows-between-redraws", function()
   advance(0.3)
   eq(holes(), B_HOLE, "the holes after the fade")
 end)
+case("grace-period-with-no-fade-after-it", function()
+  world({ set = { dimDelay = 1.0, fadeOutDuration = 0 } })
+  focus(W.b, W.w3); advance(1.0)
+  eq(holes(), A_HOLES .. " " .. B_HOLE, "the holes to the end of the grace period")
+  advance(0.1)
+  eq(holes(), B_HOLE, "the holes right after it")
+  eq(pending(), 0, "timers pending")
+end)
 
--- A raise while a fade runs: the departing holes still go, at their time.
+-- A raise while a fade runs: the departing holes still go, at their time, and no error leaves the timer's callback.
+local function advance_unhurt(seconds)
+  local ok, why = pcall(advance, seconds)
+  if not ok then error("an error left a timer's callback: " .. tostring(why):gsub("^.-:%d+: ", "", 1), 0) end
+end
 case("raise-in-a-tick-of-the-grace-period", function()
   world({ set = { dimDelay = 1.0 } })
   focus(W.b, W.w3); advance(0.3)
   local came = raise_once(hs.screen, "find", "table")
-  pcall(advance, 0.05)
+  advance_unhurt(0.05)
   eq(came(), true, "the raise reached in a tick")
   emit("windowMoved"); advance(0.1)
   eq(holes(), A_HOLES .. " " .. B_HOLE, "the holes in the grace period, after an ordinary redraw")
@@ -1227,7 +1286,7 @@ case("raise-in-a-tick-of-the-fade", function()
   world()
   focus(W.b, W.w3); advance(0.1)
   local came = raise_once(hs.screen, "find", "table")
-  pcall(advance, 0.05)
+  advance_unhurt(0.05)
   eq(came(), true, "the raise reached in a tick")
   emit("windowMoved"); advance(0.05)
   eq(holes(), "10,10,600,800~ 620,10,300,800~ " .. B_HOLE, "the holes fading, after an ordinary redraw")
@@ -1240,7 +1299,7 @@ case("raise-in-a-tick-that-draws", function()
     world()
     focus(W.b, W.w3); advance(at)
     local came = raise_once(hs.screen, "find", "string")
-    pcall(advance, 0.04)
+    advance_unhurt(0.04)
     eq(came(), true, "the raise reached in a tick " .. at .. " s past the focus change")
     advance(1) -- and no event
     eq(holes(), B_HOLE, "the holes after the fade, the raise " .. at .. " s past the focus change")
@@ -1256,7 +1315,7 @@ case("raise-that-lasts-is-told-once-a-window", function()
     if type(hint) == "table" then error("no screen can be read") end
     return find(hint)
   end
-  pcall(advance, 1)
+  advance_unhurt(1)
   eq(holes(), B_HOLE, "the holes after the fade")
   eq(#W.warned, 2, "lines in the log for two departing windows")
 end)
@@ -1264,7 +1323,10 @@ case("fade-timer-that-died-is-replaced", function()
   world()
   focus(W.b, W.w3); advance(0.1)
   for _, t in ipairs(W.timers) do if t.every then t:stop() end end
-  emit("windowMoved"); advance(0.5)
+  emit("windowMoved"); advance(0.05)
+  eq(pending(1 / 30), 1, "fade timers pending after an ordinary redraw")
+  eq(holes(), "10,10,600,800~ 620,10,300,800~ " .. B_HOLE, "the holes, two of them still fading")
+  advance(0.45)
   eq(holes(), B_HOLE, "the holes after the fade")
   eq(pending(), 0, "timers pending")
 end)
