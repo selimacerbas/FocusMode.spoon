@@ -6,7 +6,7 @@ local obj                         = {}
 obj.__index                       = obj
 
 obj.name                          = "FocusMode"
-obj.version                       = "0.3.1"
+obj.version                       = "0.4.0"
 obj.author                        = "Selim Acerbas"
 obj.homepage                      = "https://github.com/selimacerbas/FocusMode.spoon"
 obj.license                       = "MIT"
@@ -68,24 +68,34 @@ obj._screenWatcher                = nil -- hs.screen.watcher
 obj._mouseTap                     = nil -- hs.eventtap for mouse moved
 obj._mouseTimer                   = nil -- throttle timer for mouse
 obj._redrawTimer                  = nil -- debounce timer for redraw coalescing
+obj._trailingTimer                = nil -- one more redraw after a focus change
 obj._menubar                      = nil -- hs.menubar indicator
 obj._running                      = false
 
+-- Suspend internals
+obj._suspendCounts                = {}    -- reason -> holds not yet resumed; a reason with none has no entry
+obj._suspended                    = false -- true while any count stands; written by _syncSuspended alone
+obj._suspendTimer                 = nil   -- ends the timed hold
+
 -- Screenshot-awareness internals
-obj._suspended                    = false
-obj._suspendTimer                 = nil
 obj._ssKeyTap                     = nil -- keyDown tap for ⌘⇧3/4/5/6
 obj._ssAppWatcher                 = nil -- watches Screenshot app activation/termination
 obj._spaceWatcher                 = nil -- hs.spaces.watcher for space changes
 
 -- Fade transition internals
-obj._prevHoles                    = {}  -- screenUUID -> {winId -> rect} from last redraw
-obj._retiringHoles                = {}  -- array of {uuid, winId, rect, alpha, createdAt, graceUntil}
+obj._prevHoles                    = {}  -- screenUUID -> {winId -> hole} from last redraw
+obj._retiringHoles                = {}  -- array of {uuid, winId, win, rect, alpha, createdAt, graceUntil}
 obj._fadeTimer                    = nil -- 30fps timer for animating retiring holes
 
 -- Mouse-window cache (avoids repeated hs.window.orderedWindows calls)
 obj._lastMouseWinId               = nil
 obj._lastMouseWinFrame            = nil
+
+-- What the spoon's own timed hold counts under (screenshots, _suspendFor): a table, so no caller's reason equals it
+local TIMED_HOLD                  = {}
+
+-- PaperWM tries a window that had no Space once more after its 0.2 s animation, so a new window can land twice
+local TRAILING_REDRAW_DELAY       = 0.25
 
 -- Utility: shallow copy
 local function copy(t)
@@ -99,11 +109,28 @@ local function isValidWindow(w)
     if not w then return false end
     if not w:isStandard() then return false end
     if w:isMinimized() then return false end
-    if not w:application() then return false end
+    local app = w:application()
+    if not app or app:isHidden() then return false end
     if not w:screen() then return false end
     local f = w:frame()
-    local visible = (type(w.isVisible) == "function") and w:isVisible() or true
-    return f and f.w > 0 and f.h > 0 and visible
+    return f and f.w > 0 and f.h > 0
+end
+
+-- A window's frame in its screen's canvas coordinates
+local function holeRect(f, s)
+    local sFrame = s:frame()
+    return { x = f.x - sFrame.x, y = f.y - sFrame.y, w = f.w, h = f.h }
+end
+
+-- Move a retiring hole to where its window is now; a window that is gone leaves the hole where it last stood
+local function followWindow(hole)
+    -- A closed window may answer with an empty frame or not at all, and a raise here would end every redraw of the fade
+    local ok, f = pcall(hole.win.frame, hole.win)
+    if not ok or not f or f.w <= 0 or f.h <= 0 then return end
+    local s = hs.screen.find(f) -- as hs.window:screen() does, without its second read of the frame
+    if not s then return end
+    hole.uuid = s:getUUID()
+    hole.rect = holeRect(f, s)
 end
 
 -- Get window under mouse (topmost visible window containing point)
@@ -142,35 +169,59 @@ function obj:_applySuspendState()
     end
 end
 
-function obj:_setSuspended(flag)
-    if self._suspended == flag then return end
-    self._suspended = flag
-    if flag then
+-- Derive _suspended from the counts and act on a change
+function obj:_syncSuspended()
+    local held = next(self._suspendCounts) ~= nil
+    if self._suspended == held then return end
+    self._suspended = held
+    if held then
         -- Entering suspend: stop any ongoing fades
         self._retiringHoles = {}
         self._prevHoles = {}
         if self._fadeTimer then self._fadeTimer:stop(); self._fadeTimer = nil end
+        self:_applySuspendState()
     end
-    self:_applySuspendState()
     self:_updateMenubarTooltip()
-    -- Optional: nudge a redraw after resuming
-    if not flag then self:_scheduleRedraw() end
+    if not held and self._running then
+        -- Windows moved under the hold, so the dim comes back through a redraw, which shows it once its holes are cut.
+        -- The debounced one stands behind it, for a window that lands just past the resume (Hammerspoon tells a move
+        -- 0.5 s late) and for a raise in the first, which would leave the dim hidden
+        self:_scheduleRedraw()
+        self:_redraw()
+    end
 end
 
-function obj:_suspendFor(seconds)
-    self:_setSuspended(true)
+function obj:_stopSuspendTimer()
     if self._suspendTimer then
         self._suspendTimer:stop(); self._suspendTimer = nil
     end
+end
+
+-- The timed hold is one count however often it is asked for, so one end takes it whole. The Screenshot app's activation
+-- takes it without a timer: the deactivation's _suspendFor or a key's running timer ends it then
+function obj:_holdTimed()
+    if not self._suspendCounts[TIMED_HOLD] then self:suspend(TIMED_HOLD) end
+end
+
+function obj:_suspendFor(seconds)
+    self:_holdTimed()
+    self:_stopSuspendTimer()
     self._suspendTimer = hs.timer.doAfter(seconds or self.screenshotSuspendSecondsShort, function()
         self._suspendTimer = nil
-        self:_setSuspended(false)
+        self:resume(TIMED_HOLD)
     end)
+end
+
+-- A hold left by a caller that never resumed must not outlive a stop
+function obj:_dropSuspends()
+    self:_stopSuspendTimer()
+    self._suspendCounts = {}
+    self:_syncSuspended()
 end
 
 -- --------------------------------------------------------
 
--- Rebuild overlays for all screens if needed
+-- Rebuild overlays for all screens if needed; a new one stays hidden until _redraw has cut its holes
 function obj:_ensureOverlays()
     local screens = hs.screen.allScreens()
     local known = {}
@@ -200,13 +251,10 @@ function obj:_ensureOverlays()
                 roundedRectRadii = { xRadius = 0, yRadius = 0 },
             }
 
-            if self._suspended then cv:hide() else cv:show() end
             self._overlays[uuid] = cv
         else
             -- Keep the canvas positioned to the current screen frame (if resolution changed)
             self._overlays[uuid]:frame(s:frame())
-            -- Keep visibility consistent with suspend state
-            if self._suspended then self._overlays[uuid]:hide() else self._overlays[uuid]:show() end
         end
     end
 
@@ -220,26 +268,24 @@ function obj:_ensureOverlays()
 end
 
 -- Compute per-screen hole rectangles for windows to undim
--- Returns: screenUUID -> array of {rect={x,y,w,h}, winId=number}
+-- Returns: screenUUID -> array of {rect={x,y,w,h}, winId=number, win=hs.window}
 function obj:_computeHolesPerScreen()
-    local holes = {} -- screenUUID -> array of {rect, winId}
+    local holes = {} -- screenUUID -> array of {rect, winId, win}
     local frontApp = hs.application.frontmostApplication()
     local seen = {} -- winId -> true, prevents duplicate holes
 
+    -- Validates the window itself, so no caller does, and asks nothing again of a window that has its hole: each test
+    -- is a handful of Accessibility calls
     local function addHoleForWindow(w)
-        if not isValidWindow(w) then return end
         local wid = w:id()
-        if not wid then return end
-        if seen[wid] then return end
+        if not wid or seen[wid] then return end
+        if not isValidWindow(w) then return end
         seen[wid] = true
         local s = w:screen()
         if not s then return end
         local uuid = s:getUUID()
-        local sFrame = s:frame()
-        local f = w:frame()
-        local loc = { x = f.x - sFrame.x, y = f.y - sFrame.y, w = f.w, h = f.h }
         holes[uuid] = holes[uuid] or {}
-        table.insert(holes[uuid], { rect = loc, winId = wid })
+        table.insert(holes[uuid], { rect = holeRect(w:frame(), s), winId = wid, win = w })
     end
 
     -- If suspended (e.g., screenshot in progress), leave everything to macOS
@@ -250,11 +296,11 @@ function obj:_computeHolesPerScreen()
     -- 1) Undim focused window(s)
     if self.perWindowFocus then
         local fw = hs.window.focusedWindow()
-        if fw and isValidWindow(fw) then addHoleForWindow(fw) end
+        if fw then addHoleForWindow(fw) end
     else
         if frontApp then
             for _, w in ipairs(frontApp:allWindows()) do
-                if isValidWindow(w) then addHoleForWindow(w) end
+                addHoleForWindow(w)
             end
         end
     end
@@ -273,7 +319,7 @@ function obj:_computeHolesPerScreen()
                 local app = mw:application()
                 if app then
                     for _, w in ipairs(app:allWindows()) do
-                        if isValidWindow(w) then addHoleForWindow(w) end
+                        addHoleForWindow(w)
                     end
                 else
                     addHoleForWindow(mw)
@@ -300,6 +346,16 @@ function obj:_scheduleRedraw()
     end)
 end
 
+-- One redraw after the last focus change, for a window that lands a second time once the debounced redraw ran
+function obj:_scheduleTrailingRedraw()
+    if self._trailingTimer then self._trailingTimer:stop() end
+    self._trailingTimer = hs.timer.doAfter(TRAILING_REDRAW_DELAY, function()
+        self._trailingTimer = nil
+        if self._suspended then return end
+        self:_redraw()
+    end)
+end
+
 -- Update canvas holes according to current focus & mouse state
 function obj:_redraw()
     if not self._running then return end
@@ -321,7 +377,7 @@ function obj:_redraw()
 
         -- Diff: holes in _prevHoles but not in activeIds → retire them
         for uuid, prevMap in pairs(self._prevHoles) do
-            for winId, rect in pairs(prevMap) do
+            for winId, hole in pairs(prevMap) do
                 if not activeIds[winId] then
                     local alreadyRetiring = false
                     for _, rh in ipairs(self._retiringHoles) do
@@ -331,7 +387,8 @@ function obj:_redraw()
                         table.insert(self._retiringHoles, {
                             uuid       = uuid,
                             winId      = winId,
-                            rect       = rect,
+                            win        = hole.win,
+                            rect       = hole.rect,
                             alpha      = 1.0,
                             createdAt  = now,
                             graceUntil = now + (self.dimDelay or 0),
@@ -348,12 +405,15 @@ function obj:_redraw()
             end
         end
 
+        -- A tiler may move these windows while their holes fade: keep each hole on its window
+        for _, rh in ipairs(self._retiringHoles) do followWindow(rh) end
+
         -- Save current holes for next diff
         self._prevHoles = {}
         for uuid, holeList in pairs(holesPerScreen) do
             self._prevHoles[uuid] = {}
             for _, h in ipairs(holeList) do
-                self._prevHoles[uuid][h.winId] = h.rect
+                self._prevHoles[uuid][h.winId] = h
             end
         end
 
@@ -422,6 +482,8 @@ function obj:_redraw()
             cv:removeElement(i + 1)
         end
     end
+
+    self:_applySuspendState()
 end
 
 -- Fade timer callback: animate retiring holes alpha and clean up finished ones
@@ -487,8 +549,9 @@ end
 function obj:_startWatchers()
     if self._wf then return end
 
-    -- Watch only the CURRENT Space for fewer spurious events
-    self._wf = hs.window.filter.new(nil):setCurrentSpace(true)
+    -- An event source alone, so not limited to the current Space: a filter that is makes Hammerspoon walk all windows
+    -- of an app each time one of them appears
+    self._wf = hs.window.filter.new(nil)
 
     local wf = hs.window.filter
     local function safeSubscribe(ev, cb)
@@ -504,10 +567,12 @@ function obj:_startWatchers()
     end
 
     -- Subscribe (omit wf.windowsChanged — it's noisy and redundant here)
-    safeSubscribe(wf.windowFocused, onEvent)
+    safeSubscribe(wf.windowFocused, function()
+        onEvent()
+        self:_scheduleTrailingRedraw()
+    end)
     safeSubscribe(wf.windowUnfocused, onEvent)
     safeSubscribe(wf.windowMoved, onEvent)
-    safeSubscribe(wf.windowResized, onEvent)
     safeSubscribe(wf.windowMinimized, onEvent)
     safeSubscribe(wf.windowUnminimized, onEvent)
     safeSubscribe(wf.windowDestroyed, onEvent)
@@ -568,7 +633,7 @@ function obj:_startWatchers()
         self._ssAppWatcher = hs.application.watcher.new(function(appName, event, app)
             if _isScreenshotApp(app) then
                 if event == hs.application.watcher.activated or event == hs.application.watcher.launched then
-                    self:_setSuspended(true)
+                    self:_holdTimed()
                 elseif event == hs.application.watcher.deactivated or event == hs.application.watcher.terminated then
                     -- give the system a moment to finish writing the file(s)
                     self:_suspendFor(0.5)
@@ -612,9 +677,9 @@ function obj:_stopWatchers()
         self._redrawTimer:stop()
         self._redrawTimer = nil
     end
-    if self._suspendTimer then
-        self._suspendTimer:stop()
-        self._suspendTimer = nil
+    if self._trailingTimer then
+        self._trailingTimer:stop()
+        self._trailingTimer = nil
     end
     if self._fadeTimer then
         self._fadeTimer:stop()
@@ -674,7 +739,7 @@ end
 function obj:_updateMenubarTooltip()
     if not self._menubar then return end
     if self._suspended then
-        self._menubar:setTooltip("FocusMode paused (screenshot)")
+        self._menubar:setTooltip("FocusMode paused")
     else
         self._menubar:setTooltip("FocusMode active")
     end
@@ -709,9 +774,12 @@ function obj:start()
 end
 
 --- FocusMode:stop()
---- Stops the dimming and removes overlays/watchers/menubar.
+--- Stops the dimming and removes overlays/watchers/menubar. Drops every suspend count, also when already stopped.
 function obj:stop()
-    if not self._running then return self end
+    if not self._running then
+        self:_dropSuspends()
+        return self
+    end
     self._running = false
     self:_stopWatchers()
     self._prevHoles = {}
@@ -721,6 +789,7 @@ function obj:stop()
         self._overlays[uuid] = nil
     end
     self:_hideMenubar()
+    self:_dropSuspends()
     self._log.i("FocusMode stopped")
     return self
 end
@@ -728,6 +797,54 @@ end
 --- FocusMode:toggle()
 function obj:toggle()
     if self._running then return self:stop() else return self:start() end
+end
+
+-- The reason a call counts under; the error points at the caller of suspend or resume
+local function suspendKey(reason)
+    if reason == nil then return "default" end
+    if reason ~= TIMED_HOLD and type(reason) ~= "string" then
+        error("FocusMode: the reason must be a string, got " .. type(reason), 3)
+    end
+    return reason
+end
+
+--- FocusMode:suspend([reason])
+--- Hides the dim until the matching :resume(). Holds are counted by reason: each call adds one to its reason's count,
+--- and the dim stays hidden while any count stands.
+---
+--- Parameters:
+---  * reason - a string naming who holds the dim, such as "move"; without one the call counts under "default"
+---
+--- Returns:
+---  * The FocusMode object
+---
+--- Notes:
+---  * A hold taken while FocusMode is stopped counts: a :start() under it comes up with the dim hidden
+---  * :stop() drops every count
+function obj:suspend(reason)
+    local key = suspendKey(reason)
+    self._suspendCounts[key] = (self._suspendCounts[key] or 0) + 1
+    self:_syncSuspended()
+    return self
+end
+
+--- FocusMode:resume([reason])
+--- Takes one from the reason's count; the dim comes back when no count of any reason is left.
+---
+--- Parameters:
+---  * reason - the string given to :suspend(); without one the call acts on "default"
+---
+--- Returns:
+---  * The FocusMode object
+---
+--- Notes:
+---  * A resume of a reason with no count does nothing, so a count never goes under zero
+function obj:resume(reason)
+    local key = suspendKey(reason)
+    local left = (self._suspendCounts[key] or 0) - 1
+    self._suspendCounts[key] = left > 0 and left or nil
+    self:_syncSuspended()
+    return self
 end
 
 -- Hotkeys

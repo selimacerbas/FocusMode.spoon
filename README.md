@@ -131,6 +131,18 @@ Set these before `:start()` in `init.lua`.
 * `spoon.FocusMode:stop()` – Stop and clean up.
 * `spoon.FocusMode:toggle()` – Toggle running state.
 * `spoon.FocusMode:bindHotkeys({ start = {...}, stop = {...} })` – Rebind hotkeys.
+* `spoon.FocusMode:suspend(reason)`: Hide the dim until the matching `resume(reason)`.
+* `spoon.FocusMode:resume(reason)`: Take back one `suspend` of that reason.
+
+`suspend` and `resume` are for code that needs the overlays out of the way for a while, such as a window move through Mission Control:
+
+* Holds are **counted by reason**, a string you choose (`"move"`, `"switch"`). Each `suspend` adds one to its reason's count, each `resume` takes one, and the dim stays hidden while any count stands. Two overlapping moves need two resumes.
+* A `resume` of one reason never ends the hold of another, nor a screenshot's, and the end of a screenshot never ends yours.
+* A `resume` of a reason with no count does nothing.
+* Without a reason, both act on the reason `"default"`. A reason that is not a string is an error.
+* A hold taken while FocusMode is stopped counts: a `start()` under it comes up with the dim hidden.
+* `stop()` drops every count taken before it, so an old hold cannot keep the next `start()` hidden; a `resume` still owed from before the `stop()` takes a count of the same reason made after it, so code that stops FocusMode drops or cancels what it still owes.
+* Both return the `FocusMode` object.
 
 > The Spoon is designed to be **click-through** and **non-activating**. Overlays join all Spaces so the shade follows you as you move.
 
@@ -141,7 +153,7 @@ Set these before `:start()` in `init.lua`.
 * For each screen, FocusMode renders a single transparent **canvas overlay**.
 * The overlay is filled with a semi-opaque rectangle (the dim), and we “punch holes” for windows that should be visible using a compositing rule.
 * Holes are created for **all windows of the focused app**; if `mouseDim = true`, holes are also added for **all windows of the app under your cursor**.
-* Redraws are **debounced** (`eventSettleDelay`) to avoid flicker while window managers are shuffling frames.
+* Redraws are **debounced** (`eventSettleDelay`) to avoid flicker while window managers are shuffling frames. One more redraw runs 0.25 s after the last focus change and does not wait for `eventSettleDelay`; it catches a window that lands a second time.
 
 ---
 
