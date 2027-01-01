@@ -181,7 +181,7 @@ function obj:_ensureOverlays()
         if not self._overlays[uuid] then
             local frame = s:frame() -- workspace frame (not fullFrame) so menubar/dock stay undimmed
             local cv = hs.canvas.new(frame)
-            cv:level(hs.canvas.windowLevels.overlay)
+            cv:level(hs.canvas.windowLevels.floating)
 
             -- Original behavior: join all Spaces + click-through
             local wb = hs.canvas.windowBehaviors
