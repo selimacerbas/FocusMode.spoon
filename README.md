@@ -111,10 +111,10 @@ Set these before `:start()` in `init.lua`.
 | ------------------------ | ------------------ | -------- | ------------------------------------------------------------------------------------- |
 | `dimAlpha`               | `number` (0..1)    | `0.45`   | Darkness of the dim overlay (higher = darker).                                        |
 | `windowCornerRadius`     | `number`           | `6`      | Rounded corners for the undimmed holes. Set `0` for sharp edges.                      |
-| `mouseDim`               | `boolean`          | `true`   | If `true`, the entire app under your cursor stays undimmed (even when not focused).   |
+| `mouseDim`               | `boolean`          | `true`   | If `true`, the entire app under your cursor stays undimmed (even when not focused). After a focus change the cursor counts again once it has moved. |
 | `mouseUpdateThrottle`    | `number` (seconds) | `0.05`   | Throttle for mouse move handling; lower is more responsive, higher is lighter on CPU. |
 | `eventSettleDelay`       | `number` (seconds) | `0.03`   | Debounce for focus/move/resize bursts (useful with tilers like PaperWM).              |
-| `perWindowFocus`         | `boolean`          | `false`  | If `true`, only the focused window is undimmed (not all windows of that app).         |
+| `perWindowFocus`         | `boolean`          | `false`  | If `true`, only the focused window is undimmed (not all windows of that app). With `mouseDim` as well, the focused window is undimmed and, once the cursor has moved, the one window under it. |
 | `fadeOutDuration`        | `number` (seconds) | `0.3`    | Duration for departing windows to fade back into the dim. Set `0` for instant.        |
 | `dimDelay`               | `number` (seconds) | `0.0`    | Grace period before fading starts. Switch back within this time for instant undim.    |
 | `screenshotAware`               | `boolean`          | `true`   | Temporarily hide overlays when taking screenshots.                                    |
@@ -133,6 +133,7 @@ Set these before `:start()` in `init.lua`.
 * `spoon.FocusMode:bindHotkeys({ start = {...}, stop = {...} })` – Rebind hotkeys.
 * `spoon.FocusMode:suspend(reason)`: Hide the dim until the matching `resume(reason)`.
 * `spoon.FocusMode:resume(reason)`: Take back one `suspend` of that reason.
+* `spoon.FocusMode:refresh()`: Redraw at once.
 
 `suspend` and `resume` are for code that needs the overlays out of the way for a while, such as a window move through Mission Control:
 
@@ -144,6 +145,12 @@ Set these before `:start()` in `init.lua`.
 * `stop()` drops every count taken before it, so an old hold cannot keep the next `start()` hidden; a `resume` still owed from before the `stop()` takes a count of the same reason made after it, so code that stops FocusMode drops or cancels what it still owes.
 * Both return the `FocusMode` object.
 
+`refresh` is for code that has just moved windows, such as a wrapper around a tiler's action. Hammerspoon reports a move about half a second late, and until then the holes stand where the windows were:
+
+* It redraws before it returns. While FocusMode is stopped or a hold stands it does nothing; the end of the last hold redraws by itself.
+* Each call may look at every visible window, so call it once, after the last move.
+* It returns the `FocusMode` object.
+
 > The Spoon is designed to be **click-through** and **non-activating**. Overlays join all Spaces so the shade follows you as you move.
 
 ---
@@ -152,7 +159,7 @@ Set these before `:start()` in `init.lua`.
 
 * For each screen, FocusMode renders a single transparent **canvas overlay**.
 * The overlay is filled with a semi-opaque rectangle (the dim), and we “punch holes” for windows that should be visible using a compositing rule.
-* Holes are created for **all windows of the focused app**; if `mouseDim = true`, holes are also added for **all windows of the app under your cursor**.
+* Holes are created for **all windows of the focused app**; if `mouseDim = true`, holes are also added for **all windows of the app under your cursor**. After a focus change the cursor counts again only once it stands somewhere else than it did at that change, so a cursor at rest does not keep a second app lit when you switch by keyboard, nor does one that a tiler moves and puts back at once.
 * Redraws are **debounced** (`eventSettleDelay`) to avoid flicker while window managers are shuffling frames. One more redraw runs 0.25 s after the last focus change and does not wait for `eventSettleDelay`; it catches a window that lands a second time.
 
 ---
@@ -203,6 +210,12 @@ nav:bind({ "shift" }, "2", nil, wrapMove(A.move_window_2), nil, wrapMove(A.move_
 * Focus and swap actions (`h/j/k/l`) call PaperWM directly — no wrappers, zero latency.
 * Only `wrapMove` and `wrapSwitch` add a 0.25s delayed `refresh_windows` to let Mission Control settle.
 * Tune `spoon.FocusMode.eventSettleDelay` (e.g., `0.02`–`0.05`) for your machine.
+
+---
+
+## 🧪 Tests
+
+From the root of the repository, without Hammerspoon: `nvim --headless --clean -l tests/focusmode-check.lua`, or the same file with a Lua 5.4.
 
 ---
 

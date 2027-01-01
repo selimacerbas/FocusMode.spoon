@@ -6,7 +6,7 @@ local obj                         = {}
 obj.__index                       = obj
 
 obj.name                          = "FocusMode"
-obj.version                       = "0.4.0"
+obj.version                       = "0.4.1"
 obj.author                        = "Selim Acerbas"
 obj.homepage                      = "https://github.com/selimacerbas/FocusMode.spoon"
 obj.license                       = "MIT"
@@ -21,7 +21,8 @@ obj.dimAlpha                      = 0.45
 --- Corner radius for undimmed windows (visual nicety). Set to 0 for sharp edges.
 obj.windowCornerRadius            = 6
 
---- If true, the app under the mouse pointer is also undimmed (even if it isn't focused).
+--- If true, the app under the mouse pointer is also undimmed (even if it isn't focused). After a focus change the
+--- pointer counts again once it has moved.
 --- (Renamed from `mouseUndim` → `mouseDim`; old key is still honored.)
 obj.mouseDim                      = true
 
@@ -91,6 +92,13 @@ obj._fadeTimer                    = nil -- 30fps timer for animating retiring ho
 obj._lastMouseWinId               = nil
 obj._lastMouseWinFrame            = nil
 
+-- Where the pointer stood at the last focus change, nil once it has stood elsewhere since. While it is set the pointer
+-- lights no window, so a focus change by keyboard leaves one app lit and not two. What counts is where the pointer
+-- stands, not that an event moved it: a tiler may post a move and put the pointer back, and a drag posts none. Under a
+-- hold nobody asks, so a pointer put back before the hold ends has not moved either. A start, a Space change and the
+-- end of a hold are no focus change
+obj._pointerRest                  = nil
+
 -- What the spoon's own timed hold counts under (screenshots, _suspendFor): a table, so no caller's reason equals it
 local TIMED_HOLD                  = {}
 
@@ -122,21 +130,39 @@ local function holeRect(f, s)
     return { x = f.x - sFrame.x, y = f.y - sFrame.y, w = f.w, h = f.h }
 end
 
--- Move a retiring hole to where its window is now; a window that is gone leaves the hole where it last stood
-local function followWindow(hole)
-    -- A closed window may answer with an empty frame or not at all, and a raise here would end every redraw of the fade
-    local ok, f = pcall(hole.win.frame, hole.win)
-    if not ok or not f or f.w <= 0 or f.h <= 0 then return end
+-- followWindow's reads, any of which may raise: a closed window may answer with an empty frame or not at all, and a
+-- screen may go between two of them
+local function readWindow(hole)
+    local f = hole.win:frame()
+    if not f or f.w <= 0 or f.h <= 0 then return false end
     local s = hs.screen.find(f) -- as hs.window:screen() does, without its second read of the frame
-    if not s then return end
-    hole.uuid = s:getUUID()
-    hole.rect = holeRect(f, s)
+    if not s then return false end
+    local uuid, was, now = s:getUUID(), hole.rect, holeRect(f, s)
+    local moved = uuid ~= hole.uuid or now.x ~= was.x or now.y ~= was.y or now.w ~= was.w or now.h ~= was.h
+    hole.uuid, hole.rect = uuid, now
+    return moved
+end
+
+-- Move a retiring hole to where its window is now and tell whether it moved; a window that is gone leaves the hole
+-- where it last stood. A raise is told once a hole, since a fade asks thirty times a second
+local function followWindow(hole)
+    local ok, moved = pcall(readWindow, hole)
+    if ok then return moved end
+    if not hole.told then
+        hole.told = true
+        obj._log.w("a departing window cannot be followed: " .. tostring(moved))
+    end
+    return false
+end
+
+local function pointerPlace()
+    return (type(hs.mouse.absolutePosition) == "function" and hs.mouse.absolutePosition())
+        or hs.mouse.getAbsolutePosition()
 end
 
 -- Get window under mouse (topmost visible window containing point)
 local function windowUnderMouse()
-    local pt = (type(hs.mouse.absolutePosition) == "function" and hs.mouse.absolutePosition())
-        or hs.mouse.getAbsolutePosition()
+    local pt = pointerPlace()
 
     -- Prefer strict z-order; filter for on-screen/visible via isValidWindow
     local wins = hs.window.orderedWindows()
@@ -307,7 +333,7 @@ function obj:_computeHolesPerScreen()
 
     -- 2) Mouse-aware: undim window/app under the cursor
     if self.mouseDim then
-        local mw = windowUnderMouse()
+        local mw = self:_pointerHasMoved() and windowUnderMouse()
         if mw then
             -- Cache the mouse window frame to avoid hs.window.orderedWindows on next move
             self._lastMouseWinId = mw:id()
@@ -417,10 +443,19 @@ function obj:_redraw()
             end
         end
 
-        -- Start fade timer if needed
-        if #self._retiringHoles > 0 and not self._fadeTimer then
+        -- Start fade timer if needed, also in the place of one that died
+        if #self._retiringHoles > 0 and not (self._fadeTimer and self._fadeTimer:running()) then
+            local told = false
             self._fadeTimer = hs.timer.doEvery(1 / 30, function()
-                self:_tickFade()
+                -- Hammerspoon stops a timer whose callback raises, which would leave the fading holes up. The redraw
+                -- paints what the tick could not, after the last tick too
+                local ok, err = pcall(self._tickFade, self)
+                if ok then return end
+                if not told then
+                    told = true
+                    self._log.w("a fade step failed: " .. tostring(err))
+                end
+                self:_scheduleRedraw()
             end)
         end
     else
@@ -428,7 +463,12 @@ function obj:_redraw()
         self._retiringHoles = {}
     end
 
-    -- === Render all holes onto each canvas ===
+    self:_drawHoles(holesPerScreen)
+    self:_applySuspendState()
+end
+
+-- Draw these holes and the retiring ones onto each canvas; asks nothing of any window
+function obj:_drawHoles(holesPerScreen)
     for uuid, cv in pairs(self._overlays) do
         local s = hs.screen.find(uuid)
         if s then
@@ -439,8 +479,7 @@ function obj:_redraw()
 
         -- Collect active holes (alpha=1) + retiring holes (fading alpha) for this screen
         local allHoles = {}
-        local screenHoles = holesPerScreen[uuid] or {}
-        for _, h in ipairs(screenHoles) do
+        for _, h in pairs(holesPerScreen[uuid] or {}) do
             table.insert(allHoles, { rect = h.rect, alpha = 1.0 })
         end
         for _, rh in ipairs(self._retiringHoles) do
@@ -482,11 +521,13 @@ function obj:_redraw()
             cv:removeElement(i + 1)
         end
     end
-
-    self:_applySuspendState()
 end
 
--- Fade timer callback: animate retiring holes alpha and clean up finished ones
+-- Fade timer callback: animate retiring holes alpha, keep each on its window and clean up finished ones.
+-- It draws the other holes as the last redraw found them: a full redraw asks every visible app for its windows, too
+-- much to do thirty times a second. Whatever moves them schedules one of its own, but Hammerspoon tells a move about
+-- half a second late: a focused or hovered window that moves during a fade keeps its hole at the old place until the
+-- trailing redraw or that late event
 function obj:_tickFade()
     if #self._retiringHoles == 0 then
         if self._fadeTimer then self._fadeTimer:stop(); self._fadeTimer = nil end
@@ -515,11 +556,13 @@ function obj:_tickFade()
         if h.alpha <= 0 then
             table.remove(self._retiringHoles, i)
             changed = true
+        elseif followWindow(h) then -- in the grace period too, where no alpha changes
+            changed = true
         end
     end
 
     if changed then
-        self:_redraw()
+        self:_drawHoles(self._prevHoles)
     end
 
     if #self._retiringHoles == 0 and self._fadeTimer then
@@ -528,15 +571,32 @@ function obj:_tickFade()
     end
 end
 
+-- Has the pointer stood elsewhere than where it stood at the last focus change? Once it has, that place is forgotten,
+-- so a pointer that comes back to it still counts. Less than a point is no move: a program that puts the pointer back
+-- may lose the fraction of its place
+function obj:_pointerHasMoved()
+    local rest = self._pointerRest
+    if not rest then return true end
+    local pt = pointerPlace()
+    if math.abs(pt.x - rest.x) < 1 and math.abs(pt.y - rest.y) < 1 then return false end
+    self._pointerRest = nil
+    return true
+end
+
 -- Mouse move handling (throttled); schedule redraw to follow cursor without clicks
 function obj:_handleMouseMoved()
     if not self.mouseDim then return end
     if self._suspended then return end -- no-op while screenshots
 
+    -- The first move after a focus change redraws wherever it ends: a frame cached before says nothing of what is lit
+    if self._pointerRest then
+        if self:_pointerHasMoved() then self:_scheduleRedraw() end
+        return
+    end
+
     -- Fast path: if mouse is still within the cached window frame, skip redraw
     if self._lastMouseWinFrame then
-        local pt = (type(hs.mouse.absolutePosition) == "function" and hs.mouse.absolutePosition())
-            or hs.mouse.getAbsolutePosition()
+        local pt = pointerPlace()
         local f = self._lastMouseWinFrame
         if pt.x >= f.x and pt.x <= f.x + f.w and pt.y >= f.y and pt.y <= f.y + f.h then
             return
@@ -566,17 +626,28 @@ function obj:_startWatchers()
         self:_scheduleRedraw()
     end
 
-    -- Subscribe (omit wf.windowsChanged — it's noisy and redundant here)
-    safeSubscribe(wf.windowFocused, function()
+    local function onFocusChange()
+        -- Under a hold too: its end must not light the window the pointer was left on
+        self._pointerRest = pointerPlace()
         onEvent()
         self:_scheduleTrailingRedraw()
-    end)
-    safeSubscribe(wf.windowUnfocused, onEvent)
+    end
+
+    -- Subscribe (omit wf.windowsChanged — it's noisy and redundant here)
+    safeSubscribe(wf.windowFocused, onFocusChange)
+    -- A focus change too: of an app activated before it unhides, the filter tells the focus lost and not the one gained
+    safeSubscribe(wf.windowUnfocused, onFocusChange)
     safeSubscribe(wf.windowMoved, onEvent)
     safeSubscribe(wf.windowMinimized, onEvent)
     safeSubscribe(wf.windowUnminimized, onEvent)
     safeSubscribe(wf.windowDestroyed, onEvent)
     safeSubscribe(wf.windowCreated, onEvent)
+    -- A hidden app has no hole, so its windows' coming and going redraws. The default filter allows visible windows
+    -- alone and drops windowUnhidden and windowUnminimized, told while the window still counts as not visible:
+    -- windowVisible, told right after them, is the one that arrives
+    safeSubscribe(wf.windowHidden, onEvent)
+    safeSubscribe(wf.windowUnhidden, onEvent)
+    safeSubscribe(wf.windowVisible, onEvent)
 
     -- Screen watcher (resolution/display changes)
     self._screenWatcher = hs.screen.watcher.new(function()
@@ -689,6 +760,7 @@ function obj:_stopWatchers()
     self._retiringHoles = {}
     self._lastMouseWinId = nil
     self._lastMouseWinFrame = nil
+    self._pointerRest = nil
 end
 
 function obj:_showMenubar()
@@ -768,7 +840,8 @@ function obj:start()
     self:_ensureOverlays()
     self:_startWatchers()
     self:_showMenubar()
-    self:_redraw() -- immediate first paint
+    self:_scheduleRedraw() -- ahead of the first paint, whose raise would otherwise leave the dim hidden for good
+    self:_redraw()         -- immediate first paint
     self._log.i("FocusMode started")
     return self
 end
@@ -802,7 +875,8 @@ end
 -- The reason a call counts under; the error points at the caller of suspend or resume
 local function suspendKey(reason)
     if reason == nil then return "default" end
-    if reason ~= TIMED_HOLD and type(reason) ~= "string" then
+    -- rawequal, since ~= would hand the key to a caller's table that brings its own __eq
+    if not rawequal(reason, TIMED_HOLD) and type(reason) ~= "string" then
         error("FocusMode: the reason must be a string, got " .. type(reason), 3)
     end
     return reason
@@ -844,6 +918,23 @@ function obj:resume(reason)
     local left = (self._suspendCounts[key] or 0) - 1
     self._suspendCounts[key] = left > 0 and left or nil
     self:_syncSuspended()
+    return self
+end
+
+--- FocusMode:refresh()
+--- Redraws at once, for code that has just moved windows: Hammerspoon tells a move about half a second late.
+---
+--- Parameters:
+---  * None
+---
+--- Returns:
+---  * The FocusMode object
+---
+--- Notes:
+---  * Does nothing while FocusMode is stopped or a hold stands; the end of the last hold redraws by itself
+---  * Each call may look at every visible window, so call it once, after the last move
+function obj:refresh()
+    if self._running and not self._suspended then self:_redraw() end
     return self
 end
 
